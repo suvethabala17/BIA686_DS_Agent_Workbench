@@ -38,6 +38,7 @@
       <label for="profileSelect">Model profile</label>
       <select id="profileSelect" class="select wide"></select>
     </div>
+    <label class="chk" title="Pause after the Principal's review so you can approve or override each decision before any model is trained"><input type="checkbox" id="reviewChk" checked> Review decisions</label>
     <button class="btn accent" id="sendBtn">Send to Principal</button>
     <div class="goal-hint" id="profileHint"></div>
     <div class="progress" id="progress"><div class="bar"></div></div>
@@ -52,6 +53,7 @@
         <div class="runhead" id="runhead"></div>
         <div class="kpis" id="kpis"></div>
         <div id="goalcheck"></div>
+        <div id="review"></div>
         <div class="tabs" id="tabs">
           <button data-tab="diag" class="tab active"><span class="l">Agent Diagnostics &amp; Explainability</span><span class="s">Diagnostics</span></button>
           <button data-tab="audit" class="tab"><span class="l">Data &amp; Leakage Audit</span><span class="s">Data &amp; Leakage</span></button>

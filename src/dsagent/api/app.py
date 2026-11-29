@@ -80,10 +80,13 @@ class _NoCacheStatic(StaticFiles):
 
 
 def create_app(
-    *, start_kwargs: Callable[[], dict[str, Any]] | None = None, web_dir: str | Path | None = None
+    *,
+    start_kwargs: Callable[[], dict[str, Any]] | None = None,
+    web_dir: str | Path | None = None,
+    review_kwargs: Callable[[], dict[str, Any]] | None = None,
 ) -> FastAPI:
     """Build the app. ``start_kwargs`` (tests) returns extra keyword arguments for ``service.start_run`` such as a
-    fake ``llm`` and small ``limits``."""
+    fake ``llm`` and small ``limits``; ``review_kwargs`` the same for ``service.submit_review`` (a fake ``llm``)."""
     app = FastAPI(title="DS Agent Workbench API", version="0.1.0")
     max_mb = load_limits().data.max_upload_mb
 
@@ -159,6 +162,7 @@ def create_app(
         benchmark: str | None = Form(None),
         upload_id: str | None = Form(None),
         file: UploadFile | None = File(None),
+        review_decisions: bool = Form(False),  # the dashboard's checkbox sends it (checked by default there)
     ) -> Response:
         known = sorted(load_llm_config().profiles)
         if profile not in known:
@@ -174,9 +178,34 @@ def create_app(
             profile=profile,
             time_column=(time_column or None) or (bench.time_column if bench else None),
             metric=metric or None,
+            review_decisions=review_decisions,
             **extra,
         )
         return _ok({"run_id": _api_id(run_id), "run_key": run_id}, 201)
+
+    # ---- human review of the decisions (Phase 6) ----
+    @app.get("/api/runs/{run_id}/review")
+    def review(run_id: str) -> Response:
+        return _ok(service.get_review(_key(run_id)))
+
+    @app.post("/api/runs/{run_id}/review", status_code=202)
+    async def submit_review(run_id: str, request: Request) -> Response:
+        from dsagent.core.review import ReviewError
+
+        try:
+            body = await request.json()
+        except ValueError:
+            raise HTTPException(
+                400, 'send JSON: {"actions": [{"decision_id", "action", "reason"}]}'
+            ) from None
+        actions = body.get("actions") if isinstance(body, dict) else None
+        if not isinstance(actions, list):
+            raise HTTPException(400, "'actions' must be a list")
+        try:
+            service.submit_review(_key(run_id), actions, **(review_kwargs() if review_kwargs else {}))
+        except ReviewError as exc:
+            return _ok({"detail": {"message": "The review was not accepted.", "problems": exc.problems}}, 422)
+        return _ok({"resumed": True, "run_id": run_id}, 202)
 
     @app.get("/api/runs")
     def runs(include_evals: bool = True) -> Response:

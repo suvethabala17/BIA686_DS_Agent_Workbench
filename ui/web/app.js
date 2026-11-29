@@ -173,6 +173,7 @@ async function startRun() {
   if (!S.sel) return notice("Pick a dataset first: upload a CSV or choose a sample.");
   const fd = new FormData();
   fd.set("goal", goal); fd.set("profile", $("#profileSelect").value);
+  fd.set("review_decisions", $("#reviewChk").checked ? "true" : "false");
   if ($("#targetSelect").value) fd.set("target", $("#targetSelect").value);
   if (S.sel.benchmark) fd.set("benchmark", S.sel.benchmark); else fd.set("upload_id", S.sel.upload_id);
   try {
@@ -185,7 +186,8 @@ async function startRun() {
 function selectRun(key) {
   clearTimeout(S.timer);
   S.goalShown = false;
-  Object.assign(S, { runKey: key, status: null, results: null, events: [], seen: new Set(), cursor: "0.0", sig: "", filter: null, drawer: null, thr: null, curveIdx: 0, card: undefined, scored: null });
+  Object.assign(S, { runKey: key, status: null, results: null, events: [], seen: new Set(), cursor: "0.0", sig: "", filter: null, drawer: null, thr: null, curveIdx: 0, card: undefined, scored: null, review: null, reviewAns: {}, reviewErr: null });
+  $("#review").innerHTML = "";
   render(); tick();
 }
 
@@ -203,6 +205,7 @@ async function tick() {
     const sig = `${st.progress.done}|${st.state}|${st.team.map(t => t.status).join("")}`;
     renderTeam(); renderLog(); renderRunBtn(); renderDrawer();
     if (sig !== S.sig) { S.sig = sig; await loadResults(); }
+    await renderReview();
     if (st.done) { loadRuns(); return; }
   } catch (e) { notice(e.message); return; }
   S.timer = setTimeout(tick, 1400);
@@ -358,6 +361,57 @@ function renderPanel() {
   if (S.tab === "eval") return renderEval();
   if (!r) { p.innerHTML = waiting("Loading…"); return; }
   ({ diag: renderDiag, audit: renderAudit, models: renderModels, code: renderCode, report: renderReport, score: renderScore }[S.tab] || renderDiag)(r, p);
+}
+
+/* ---------- Human review of the decisions (Phase 6): the run pauses until a person answers ---------- */
+const RKIND = { policy_exclusion: ["Policy exclusion", "warn"], principal_exclusion: ["Principal: exclude", "info"], principal_keep: ["Principal: keep", "mute"], override: ["Override", "bad"], note: ["Note", "mute"] };
+async function renderReview() {
+  const el = $("#review"), st = S.status, key = S.runKey;
+  if (!st || st.state !== "awaiting_review") {
+    if (S.review && st && st.state !== "awaiting_review") S.review = null;
+    el.innerHTML = ""; return;
+  }
+  if (!S.review) {
+    try { S.review = await api(`/api/runs/${key}/review`); } catch (e) { el.innerHTML = waiting(e.message); return; }
+    if (key !== S.runKey) return;
+  }
+  const rv = S.review, ans = S.reviewAns;
+  const row = it => {
+    const a = ans[it.decision_id] || { action: "approve", reason: "" };
+    const over = a.action === "override";
+    const [lab, kind] = RKIND[it.kind] || [it.kind, "mute"];
+    const effect = { policy_exclusion: "keep the column (override the leakage policy)", principal_exclusion: "keep the column", principal_keep: "exclude the column", note: "reject the note" }[it.kind] || "";
+    return `<tr class="${over ? (it.kind === "policy_exclusion" ? "rv-over-red" : "rv-over") : ""}">
+      <td>${chip(lab, kind)}</td><td class="mono">${D(it.column)}</td>
+      <td>${esc(it.rationale)}${it.evidence.length ? `<div class="mini mono">${esc(it.evidence.join(", "))}</div>` : ""}</td>
+      <td class="rv-act">${it.kind === "override" ? '<span class="mini">already an override</span>' : `
+        <button class="btn small ${over ? "ghost" : "primary"}" data-rv="${esc(it.decision_id)}" data-act="approve">Approve</button>
+        <button class="btn small ${over ? "danger" : "ghost"}" data-rv="${esc(it.decision_id)}" data-act="override" title="${esc(effect)}">Override</button>
+        ${over ? `<div class="rv-eff">→ ${esc(effect)}</div>${it.kind === "policy_exclusion" ? `<input class="rv-reason" data-reason="${esc(it.decision_id)}" placeholder="Why keep it? (required; shown in red in the report)" value="${esc(a.reason)}">` : `<input class="rv-reason" data-reason="${esc(it.decision_id)}" placeholder="Reason (optional)" value="${esc(a.reason)}">`}` : ""}`}</td></tr>`;
+  };
+  const n_over = Object.values(ans).filter(a => a.action === "override").length;
+  el.innerHTML = `<div class="card review-card">
+    <div class="rv-head"><div><h4>Review the decisions before any model is trained</h4>
+      <div class="mini">The run is paused after the Principal's review (target <span class="mono">${esc(rv.target || "—")}</span>). It is saved on disk, so you can come back later, even after a restart. Approve each decision or override it; overriding a policy (leakage) exclusion needs a reason and is shown in red in the report.</div></div>
+      <span class="spacer"></span>${chip(`${rv.items.length} decisions · ${n_over} overridden`, n_over ? "warn" : "good")}</div>
+    ${S.reviewErr ? `<ul class="problems">${S.reviewErr.map(p => `<li>${esc(p)}</li>`).join("")}</ul>` : ""}
+    <div class="tscroll"><table class="t rv-table"><tr><th>Kind</th><th>Column</th><th>Why (as recorded)</th><th>Your call</th></tr>${rv.items.map(row).join("")}</table></div>
+    <div class="rv-foot"><span class="mini">Excluded now: ${rv.excluded_now.length ? rv.excluded_now.map(c => `<span class="col-tag">${esc(c)}</span>`).join(" ") : "none"}</span><span class="spacer"></span>
+      <button class="btn primary" id="rvSubmit">${n_over ? "Submit and continue the run" : "Approve all and continue"} ▶</button></div></div>`;
+}
+async function submitReview() {
+  const key = S.runKey, rv = S.review;
+  if (!rv) return;
+  const actions = rv.items.filter(it => it.kind !== "override").map(it => { const a = S.reviewAns[it.decision_id] || { action: "approve", reason: "" }; return { decision_id: it.decision_id, action: a.action, reason: a.reason || "" }; });
+  const btn = $("#rvSubmit"); if (btn) { btn.disabled = true; btn.textContent = "Resuming…"; }
+  try {
+    const r = await fetch(`/api/runs/${key}/review`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ actions }) });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) { S.reviewErr = (body.detail && body.detail.problems) || [String(body.detail || r.statusText)]; return renderReview(); }
+    S.review = null; S.reviewAns = {}; S.reviewErr = null; $("#review").innerHTML = "";
+    notice("Review submitted; the run continues.", "ok");
+    clearTimeout(S.timer); tick();
+  } catch (e) { S.reviewErr = [e.message]; renderReview(); }
 }
 
 /* ---------- Score new data (Phase 6): the saved model scores an uploaded file ---------- */
@@ -631,8 +685,12 @@ document.addEventListener("click", e => {
   const bn = t.closest("[data-bench]");
   if (bn) { pickBenchmark(bn.dataset.bench); return; }
   if (t.closest("#thrReset")) { S.thr = null; renderPanel(); return; }
+  const rvb = t.closest("[data-rv]");
+  if (rvb) { const id = rvb.dataset.rv; S.reviewAns[id] = { action: rvb.dataset.act, reason: (S.reviewAns[id] || {}).reason || "" }; S.reviewErr = null; renderReview(); return; }
+  if (t.closest("#rvSubmit")) { submitReview(); return; }
 });
 document.addEventListener("input", e => {
+  if (e.target.dataset && e.target.dataset.reason) { const id = e.target.dataset.reason; S.reviewAns[id] = { ...(S.reviewAns[id] || { action: "override" }), reason: e.target.value }; return; }
   if (e.target.id === "thrRange" && S.results && S.results.models.threshold) {
     S.thr = +e.target.value;
     const th = S.results.models.threshold;

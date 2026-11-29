@@ -176,6 +176,24 @@ class Decision(_Model):
     status: Literal["approved", "pending_approval", "rejected"] = "pending_approval"
 
 
+class ReviewAction(_Model):
+    """A person's answer to one proposed Decision during the human review (Phase 6)."""
+
+    decision_id: str
+    action: Literal["approve", "override"]
+    reason: str = ""  # required when overriding a policy exclusion
+
+
+class HumanReview(_Model):
+    """The pause after the Principal's review: a person approves or overrides the proposed Decisions."""
+
+    status: Literal["pending", "approved"] = "pending"
+    requested_at: datetime
+    resolved_at: datetime | None = None
+    decision_ids: list[str] = Field(default_factory=list)  # the decisions that were shown
+    actions: list[ReviewAction] = Field(default_factory=list)
+
+
 class RunWarning(_Model):
     code: str  # e.g. "SAMPLED_ROWS", "LLM_FALLBACK"
     message: str
@@ -241,6 +259,8 @@ class RunState(_Model):
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)
     decisions: list[Decision] = Field(default_factory=list)
     auto_approve: bool = True  # Principal decisions take effect immediately (False: they wait for approval)
+    review_decisions: bool = False  # pause after the Principal's review for a person to approve / override
+    human_review: HumanReview | None = None
     reviewed_steps: list[str] = Field(default_factory=list)  # plan step ids the Principal has reviewed
     graph_steps: int = 0  # graph nodes executed so far (budget)
     stop_reason: str | None = None  # why the graph stopped (set by the graph)

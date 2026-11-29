@@ -283,3 +283,16 @@ body:not(.log-open) .drawer{bottom:54px}
 .tscroll .t th{position:sticky;top:0;background:var(--panel2);z-index:1}
 .gcard.bad{border-color:rgba(255,107,107,.55)}
 ul.problems{margin:6px 0 0 18px;padding:0;color:var(--red);line-height:1.7}
+.chk{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--text2);white-space:nowrap;cursor:pointer;align-self:flex-end;padding-bottom:9px}
+.chk input{accent-color:var(--accent);width:15px;height:15px}
+
+/* ---- Human review of the decisions (Phase 6) ---- */
+.review-card{border:1.5px solid var(--amber);margin:12px 0 16px;padding:16px 18px}
+.rv-head{display:flex;align-items:flex-start;gap:12px}.rv-head h4{margin:0 0 4px;font-size:15px}
+.rv-table td{vertical-align:top}.rv-act{white-space:nowrap;min-width:230px}
+.rv-over td{background:rgba(245,181,68,.07)}.rv-over-red td{background:rgba(255,107,107,.10)}
+.rv-over-red .rv-eff{color:var(--red)}.rv-eff{font-size:12px;margin:6px 0 4px;color:var(--amber)}
+.rv-reason{width:100%;min-width:220px;background:var(--bg2);border:1px solid var(--border2);color:var(--text);border-radius:7px;padding:6px 8px;font:inherit;font-size:12.5px}
+.rv-over-red .rv-reason{border-color:var(--red)}
+.rv-foot{display:flex;align-items:center;gap:12px;margin-top:12px}
+.btn.danger{background:rgba(255,107,107,.16);color:var(--red);border:1px solid rgba(255,107,107,.5)}

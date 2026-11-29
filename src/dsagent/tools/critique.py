@@ -163,8 +163,9 @@ def verify_numbers(ctx: ToolContext, inp: VerifyNumbersInput) -> VerifyNumbersOu
                 (bare_numbers if "bare number" in p else unresolved).append(p)
         bad_evidence += evidence(f.id, f.evidence)
     for d in state.decisions:
-        for p in text(f"{d.id} rationale", d.rationale):
-            (bare_numbers if "bare number" in p else unresolved).append(p)
+        if d.agent != "user":  # a reviewer's typed reason is their own words, not LLM prose
+            for p in text(f"{d.id} rationale", d.rationale):
+                (bare_numbers if "bare number" in p else unresolved).append(p)
         bad_evidence += evidence(d.id, d.evidence)
     plan_problems: list[str] = []
     if inp.include_plan_text and state.plan is not None:
@@ -341,11 +342,18 @@ def leakage_checklist(ctx: ToolContext, inp: LeakageChecklistInput) -> LeakageCh
             )
         )
 
-    # 3. critical leakage findings are excluded (and the exclusion is approved)
+    # 3. critical leakage findings are excluded (and the exclusion is approved), or kept by a HUMAN reviewer's
+    # approved override_keep (a deliberate, typed, red-flagged choice; reported below by the advisory check
+    # mandatory_exclusions_overridden). An override by the Principal (an LLM) still fails this check and blocks
+    # the final evaluation: an LLM alone can never push a critical leak through.
+    kept_on_purpose = {
+        d.column for d in state.decisions
+        if d.agent == "user" and d.action == "override_keep" and d.status == "approved" and d.column
+    }  # fmt: skip
     unresolved = []
     for f in state.findings:
         if f.category == "leakage" and f.severity == "critical":
-            unresolved += [c for c in f.columns if c not in excluded]
+            unresolved += [c for c in f.columns if c not in excluded and c not in kept_on_purpose]
     unresolved = sorted(set(unresolved))
     n_crit = sum(1 for f in state.findings if f.category == "leakage" and f.severity == "critical")
     checks.append(
@@ -355,7 +363,12 @@ def leakage_checklist(ctx: ToolContext, inp: LeakageChecklistInput) -> LeakageCh
             passed=not unresolved,
             critical=True,
             detail=(
-                f"{n_crit} critical leakage finding(s); all their columns are excluded by approved decisions."
+                f"{n_crit} critical leakage finding(s); all their columns are excluded by approved decisions"
+                + (
+                    f" or kept by a human reviewer's override ({', '.join(sorted(kept_on_purpose))})."
+                    if kept_on_purpose
+                    else "."
+                )
                 if not unresolved
                 else "Critical leakage column(s) not excluded by an approved decision: "
                 + ", ".join(unresolved)
@@ -389,14 +402,18 @@ def leakage_checklist(ctx: ToolContext, inp: LeakageChecklistInput) -> LeakageCh
     )
     over_mand = sorted(p.column for p in mandatory if p.column in overridden)
     if over_mand:
+        who = sorted(
+            {"a human reviewer" if d.agent == "user" else "the Principal" for d in state.decisions
+             if d.action == "override_keep" and d.column in over_mand}
+        )  # fmt: skip
         checks.append(
             Check(
                 id="mandatory_exclusions_overridden",
                 title="No mandatory leakage exclusion was overridden",
                 passed=False,
                 critical=False,
-                detail="The Principal kept column(s) flagged critical by the leakage tools with an explicit "
-                "override_keep: " + ", ".join(over_mand) + ". Treat the model with caution.",
+                detail=f"{' and '.join(who).capitalize()} kept column(s) flagged critical by the leakage tools "
+                "with an explicit override_keep: " + ", ".join(over_mand) + ". Treat the model with caution.",
             )
         )
 
@@ -749,9 +766,7 @@ def methodology_checklist(ctx: ToolContext, inp: MethodologyChecklistInput) -> M
     targets = state.goal.targets()
     if targets:
         rows = goal_target_status(state, ctx.paths)
-        bad = [
-            r for r in rows if r.status == "not_checked" or (r.status == "unmet" and not r.reported_in)
-        ]
+        bad = [r for r in rows if r.status == "not_checked" or (r.status == "unmet" and not r.reported_in)]
         binary = task == "binary"
         checks.append(
             Check(

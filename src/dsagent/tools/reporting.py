@@ -262,16 +262,39 @@ class _Builder:
             self.add("h3", "Decisions")
             rows = []
             for d in s.decisions:
+                by = "reviewer" if d.agent == "user" else d.agent
+                why = (  # a reviewer's reason is quoted verbatim (their words, not LLM prose)
+                    f'Reviewer: "{d.rationale}"'
+                    if d.agent == "user"
+                    else self.prose(d.rationale, f"{d.id} rationale")
+                )
                 rows.append(
                     [
                         d.id,
-                        f"{d.action} {d.column or ''} (by {d.agent})".strip(),
+                        f"{d.action} {d.column or ''} (by {by})".strip(),
                         d.status,
-                        self.prose(d.rationale, f"{d.id} rationale"),
+                        why,
                         ", ".join(f"{e.output_id}.{e.field}" for e in d.evidence),
                     ]
                 )
             self.add("table", ["Id", "Decision", "Status", "Why", "Evidence"], rows)
+        hr = s.human_review
+        if hr is not None and hr.status == "approved":
+            n_over = sum(1 for a in hr.actions if a.action == "override")
+            self.add(
+                "p",
+                f"Human review: a reviewer checked {len(hr.decision_ids)} decision(s) before modeling and "
+                f"overrode {n_over}.",
+            )
+        policy_cols = set(s.policy_excluded_columns())
+        for d in s.decisions:
+            if d.agent == "user" and d.action == "override_keep" and d.column in policy_cols:
+                self.add(
+                    "alert",
+                    f"HUMAN OVERRIDE of the leakage policy: the reviewer kept '{d.column}', which the policy had "
+                    f'excluded from tool evidence. Reason given: "{d.rationale}". Scores that use this column may '
+                    "be inflated; treat them with caution.",
+                )
         self.add("p", f"Columns excluded from modeling: {', '.join(s.excluded_columns()) or 'none'}.")
         pol = [c for c in s.policy_excluded_columns() if c in s.excluded_columns()]
         if pol:
@@ -281,11 +304,15 @@ class _Builder:
                 + ", ".join(pol)
                 + ".",
             )
-        if s.overridden_columns():
+        by_principal = [
+            c for c in s.overridden_columns()
+            if any(d.agent == "principal" and d.action == "override_keep" and d.column == c for d in s.decisions)
+        ]  # fmt: skip
+        if by_principal:
             self.add(
-                "note",
+                "alert",
                 "OVERRIDE: the Principal kept column(s) that policy had excluded: "
-                + ", ".join(s.overridden_columns())
+                + ", ".join(by_principal)
                 + ". See the rationale in the decisions table and treat the results with caution.",
             )
         for w in s.warnings:
@@ -574,6 +601,7 @@ th,td{border:1px solid var(--line);padding:5px 9px;text-align:left;vertical-alig
 .finding.critical,.finding.high{border-left-color:var(--bad)}.finding .meta{color:var(--muted);font-size:.78rem}
 .sev{font-size:.7rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;margin-right:6px}
 .PASS{color:var(--ok);font-weight:700}.FAIL{color:var(--bad);font-weight:700}
+.alert{border:2px solid var(--bad);border-left-width:6px;border-radius:6px;padding:9px 13px;margin:.8em 0;color:var(--bad);font-weight:600;background:color-mix(in srgb,var(--bad) 8%,transparent)}
 """
 
 
@@ -608,6 +636,8 @@ def render_html(blocks: list[Block], title: str, plotly_js: str | None, plotly_v
             out.append(f"<p>{_esc(b[1])}</p>")
         elif kind == "note":
             out.append(f'<p class="note">{_esc(b[1])}</p>')
+        elif kind == "alert":
+            out.append(f'<div class="alert">{_esc(b[1])}</div>')
         elif kind == "ul":
             out.append("<ul>" + "".join(f"<li>{_esc(x)}</li>" for x in b[1]) + "</ul>")
         elif kind == "table":
@@ -650,6 +680,8 @@ def render_markdown(blocks: list[Block]) -> str:
             out.append(f"{b[1]}\n")
         elif kind == "note":
             out.append(f"*{b[1]}*\n")
+        elif kind == "alert":
+            out.append(f"> **⚠ {b[1]}**\n")
         elif kind == "ul":
             out.append("\n".join(f"- {x}" for x in b[1]) + "\n")
         elif kind == "table":

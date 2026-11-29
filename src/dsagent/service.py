@@ -67,7 +67,7 @@ UI_PROFILES = ("claude_dev", "claude", "backup", "dev")
 STAGES: list[tuple[str, str, tuple[str, ...], tuple[str, ...]]] = [
     ("plan", "Principal: plan", ("intake", "principal_plan"), ()),
     ("audit", "Data Auditor", ("data_auditor",), ("profile", "quality")),
-    ("review", "Principal: review", ("principal_review",), ()),
+    ("review", "Principal: review", ("principal_review", "human_review"), ()),
     ("features", "Feature Engineer", ("feature_engineer",), ("features",)),
     ("models", "Model Builder", ("model_builder",), ("modeling", "tuning")),
     ("explain", "Explainer", ("explainer",), ("explain",)),
@@ -84,6 +84,7 @@ AGENT_LABELS = {
     "explainer": "Explainer",
     "critic": "Critic",
     "policy": "Policy (code)",
+    "user": "Reviewer (human)",
 }
 
 
@@ -335,10 +336,13 @@ def start_run(
     limits: RunLimits | None = None,
     enable_cache: bool | None = None,
     allow_concurrent: bool = False,
+    review_decisions: bool = False,
 ) -> str:
     """Start the agent graph in a background thread and return the run id immediately. The run is stored under
     the configured runs root (``configure(runs_root=...)`` / ``$DSAGENT_RUNS_DIR``).
 
+    ``review_decisions``: pause after the Principal's review until a person approves / overrides the decisions
+    (``get_review`` / ``submit_review``); the status is then ``awaiting_review``.
     ``llm`` (an adapter around a fake completion) and ``limits`` are for tests. One run at a time by default:
     this machine has two CPU threads to spare (``n_jobs=2``)."""
     path = Path(data_path)
@@ -367,25 +371,40 @@ def start_run(
         data=path.name,
         target=target,
         llm_cache=cache_on,
+        review_decisions=review_decisions,
     )
+
+    def go():
+        return run_agents(
+            path,
+            goal.strip(),
+            target=target or None,
+            metric=metric,
+            time_column=time_column,
+            profile=profile,
+            runs_root=root,
+            run_id=run_id,
+            llm=llm,
+            limits=limits,
+            enable_cache=enable_cache,
+            review_decisions=review_decisions,
+        )
+
+    _spawn(run_id, paths, go)
+    return run_id
+
+
+def _spawn(run_id: str, paths: RunPaths, go) -> None:
+    """Run ``go()`` (run_agents / resume_agents) in a background thread and keep ``status.json`` current."""
 
     def work() -> None:
         job = _JOBS[run_id]
         try:
-            run_agents(
-                path,
-                goal.strip(),
-                target=target or None,
-                metric=metric,
-                time_column=time_column,
-                profile=profile,
-                runs_root=root,
-                run_id=run_id,
-                llm=llm,
-                limits=limits,
-                enable_cache=enable_cache,
-            )
-            _write_status(paths, state="finished", finished_at=datetime.now(UTC).isoformat())
+            res = go()
+            if res.paused:
+                _write_status(paths, state="awaiting_review", paused_at=datetime.now(UTC).isoformat())
+            else:
+                _write_status(paths, state="finished", finished_at=datetime.now(UTC).isoformat())
         except Exception as exc:  # noqa: BLE001 - a crash is a result to show, not a dead thread
             logger.exception("run %s crashed", run_id)
             job.error = f"{type(exc).__name__}: {exc}"[:500]
@@ -397,7 +416,72 @@ def start_run(
     with _JOBS_LOCK:
         _JOBS[run_id] = _Job(run_id=run_id, thread=thread)
     thread.start()
-    return run_id
+
+
+# ======================================================================================================
+# human review of the decisions (Phase 6)
+# ======================================================================================================
+def get_review(run_id: str) -> dict[str, Any]:
+    """What a paused run asks the reviewer: every proposed decision, its kind, rationale (references
+    resolved) and whether overriding it needs a reason. Read from the persisted state, so it survives a
+    restart. ``pending`` is False once the review was answered."""
+    from dsagent.core.review import review_payload
+
+    paths = _paths(run_id)
+    state = _read_state(paths)
+    if state is None:
+        raise ServiceError(f"run {run_id!r} has no readable state yet")
+    status = _read_json(paths.dir / STATUS_FILE) or {}
+    hr = state.human_review
+    out = review_payload(state, RefResolver(paths, state).resolve)
+    out["pending"] = status.get("state") == "awaiting_review"
+    out["review_decisions"] = state.review_decisions
+    out["answered"] = (
+        {
+            "at": hr.resolved_at.isoformat() if hr.resolved_at else None,
+            "actions": [a.model_dump() for a in hr.actions],
+        }
+        if hr is not None and hr.status == "approved"
+        else None
+    )
+    return out
+
+
+def submit_review(run_id: str, actions: list[dict[str, Any]], *, llm: LLMAdapter | None = None) -> None:
+    """Validate the reviewer's answers and resume the paused run in the background. Raises
+    ``core.review.ReviewError`` (with every problem listed) without resuming when an answer is unacceptable,
+    e.g. a policy exclusion overridden without a typed reason. ``llm`` is for tests."""
+    from dsagent.agents.graph import resume_agents
+    from dsagent.core.review import ReviewError, validate_actions
+    from dsagent.core.state import ReviewAction
+
+    paths = _paths(run_id)
+    status = _read_json(paths.dir / STATUS_FILE) or {}
+    if status.get("state") != "awaiting_review":
+        raise ServiceError(f"run {run_id} is not waiting for a review")
+    if busy := active_run():
+        raise ServiceError(f"run {busy} is still in progress; wait for it to finish")
+    state = _read_state(paths)
+    if state is None:
+        raise ServiceError(f"run {run_id!r} has no readable state")
+    try:
+        parsed = [ReviewAction.model_validate(a) for a in actions]
+    except ValueError as exc:
+        raise ReviewError([f"bad answer: {exc}"]) from exc
+    problems = validate_actions(state, parsed)
+    if problems:
+        raise ReviewError(problems)
+    _load_env()
+    root, rid = _locate(run_id)
+    _write_status(paths, state="running", resumed_at=datetime.now(UTC).isoformat())
+    answer = {"actions": [a.model_dump() for a in parsed]}
+    profile = status.get("profile") or None
+    cache = None if status.get("llm_cache") is None else bool(status.get("llm_cache"))
+    _spawn(
+        rid,
+        paths,
+        lambda: resume_agents(rid, answer, runs_root=root, profile=profile, llm=llm, enable_cache=cache),
+    )
 
 
 def wait(run_id: str, timeout: float | None = None) -> bool:
@@ -586,6 +670,8 @@ def get_status(run_id: str, *, tool_limit: int = 60) -> RunStatus:
         st = "running"
     elif raw_state == "failed" or (job is not None and job.error):
         st = "failed"
+    elif raw_state == "awaiting_review":
+        st = "awaiting_review"  # paused for a person; the checkpoint on disk survives restarts
     elif raw_state == "running":
         st = "interrupted"  # the process that was running it is gone
     elif state is not None and state.stop_reason and state.stop_reason != "all runnable steps are done":
@@ -593,7 +679,7 @@ def get_status(run_id: str, *, tool_limit: int = 60) -> RunStatus:
     else:
         st = "finished"
     done = st != "running"
-    stages = _stage_statuses(trace, state, finished=done)
+    stages = _stage_statuses(trace, state, finished=st not in ("running", "awaiting_review"))
     running = next((s for s in stages if s.status == "running"), None)
     t_in, t_out, cost, req = _usage_from_trace(trace)
     if state is not None and state.llm_usage and done:
@@ -941,7 +1027,9 @@ def load_results(run_id: str) -> RunResults:
     decisions = []
     for x in state.decisions:
         kind = (
-            "override" if x.action == "override_keep" else ("policy" if x.agent == "policy" else "principal")
+            "override"
+            if x.action == "override_keep"
+            else {"policy": "policy", "user": "reviewer"}.get(x.agent, "principal")
         )
         decisions.append(
             DecisionView(
@@ -1343,8 +1431,8 @@ def _summarize(root: Path, rid: str, source: str) -> RunSummary | None:
         state = "running"
     elif res.get("status") and res["status"] != "completed":
         state = res["status"]
-    elif status.get("state") == "failed":
-        state = "failed"
+    elif status.get("state") in ("failed", "awaiting_review"):
+        state = status["state"]
     elif status.get("state") == "running":
         state = "interrupted"
     elif stop and stop != "all runnable steps are done":
@@ -1452,6 +1540,7 @@ __all__ = [
     "configure",
     "dataset_columns",
     "eval_run_keys",
+    "get_review",
     "get_status",
     "list_benchmarks",
     "list_evals",
@@ -1467,6 +1556,7 @@ __all__ = [
     "chart_palette",
     "save_upload",
     "start_run",
+    "submit_review",
     "wait",
 ]
 
@@ -1488,4 +1578,3 @@ def chart_palette() -> dict[str, str]:
     from dsagent.tools.charts import PALETTE
 
     return dict(PALETTE)
-

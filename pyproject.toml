@@ -101,10 +101,10 @@ extend-immutable-calls = ["fastapi.File", "fastapi.Form", "fastapi.Query"]  # Fa
 "ui/*.py" = ["E501"]  # inline CSS and HTML snippets
 "ui/views/*.py" = ["E501"]
 "tests/ui/*.py" = ["E501"]
-
 # Phase 6: user-facing messages, docstrings and messy-data fixtures are long single-line strings
 "src/dsagent/core/review.py" = ["E501"]
 "src/dsagent/tools/scoring.py" = ["E501"]
 "scripts/run_real_data.py" = ["E501"]
 "tests/core/test_loading_real_data.py" = ["E501"]
 "tests/tools/test_scoring.py" = ["E501"]
+

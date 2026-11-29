@@ -24,13 +24,15 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
 import polars as pl
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 
 from dsagent.agents.auditor import run_audit_step
 from dsagent.agents.common import call_tool, drop_findings_by
@@ -66,8 +68,20 @@ from dsagent.core.plan import (
     reopen_chain,
 )
 from dsagent.core.refs import RefError, RefResolver
+from dsagent.core.review import apply_review, needs_review, review_payload
 from dsagent.core.run import set_target_and_split, start_run
-from dsagent.core.state import PlanStep, Reopen, RunState, RunWarning, StepKind, save_state
+from dsagent.core.state import (
+    HumanReview,
+    PlanStep,
+    Reopen,
+    ReviewAction,
+    RunState,
+    RunWarning,
+    StepKind,
+    load_state,
+    save_state,
+    utcnow,
+)
 from dsagent.llm import LLMAdapter, load_llm_config
 from dsagent.tools.policy import apply_policy_exclusions
 from dsagent.tools.profiling import ProfileDatasetInput, profile_dataset
@@ -79,6 +93,7 @@ Route = Literal[
     "principal_plan",
     "data_auditor",
     "principal_review",
+    "human_review",
     "feature_engineer",
     "model_builder",
     "explainer",
@@ -156,6 +171,8 @@ def route(state: RunState, implemented: Collection[str] = IMPLEMENTED_AGENTS) ->
         return "stop"  # blocked on the user: the target is still unknown
     if pending_reviews(state):
         return "principal_review"
+    if needs_review(state):
+        return "human_review"  # "review decisions" runs pause here until a person approves
     step = next_runnable_step(state)
     if step is None or step.agent not in implemented:
         return "stop"
@@ -175,6 +192,8 @@ def describe_stop(state: RunState, implemented: Collection[str] = IMPLEMENTED_AG
         return "no plan"
     if state.plan.questions and state.dataset.target is None:
         return "needs user input: " + " | ".join(state.plan.questions)
+    if needs_review(state):
+        return "awaiting human review of the decisions"
     failed = [s for s in state.plan.steps if s.status == "failed"]
     if failed:
         return "step failed: " + ", ".join(f"{s.id} ({s.kind.value})" for s in failed)
@@ -228,6 +247,15 @@ class RunDeps:
         self._pre.agent = agent
         return self._pre
 
+    def bind(self, state: RunState) -> None:
+        """Point the runtime and cached contexts at ``state``. A resumed graph (after a human review, possibly
+        in a new process) hands the nodes a RunState rebuilt from the checkpoint, not the original object."""
+        if self.runtime.state is not state:
+            self.runtime.state = state
+            for ctx in (self._train, self._pre):
+                if ctx is not None:
+                    ctx.state = state
+
     def finish_split(self, state: RunState, target: str) -> None:
         assert self.raw_df is not None
         set_target_and_split(state, self.raw_df, target, runs_root=self.runs_root)
@@ -275,12 +303,14 @@ def apply_reopen(state: RunState, kind: StepKind, reason: str) -> list[PlanStep]
     return affected
 
 
-def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS):
-    """Compile the graph. Each node returns ``{"run": state}`` (the one shared RunState)."""
+def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS, checkpointer: Any = None):
+    """Compile the graph. Each node returns ``{"run": state}`` (the one shared RunState). A ``checkpointer`` is
+    needed only for runs that pause for a human review (``interrupt`` / resume)."""
 
     def node(name: str, fn: Callable[[RunState], None]) -> Callable[[GraphState], dict[str, Any]]:
         def wrapped(gs: GraphState) -> dict[str, Any]:
             state = gs["run"]
+            deps.bind(state)
             t0 = time.perf_counter()
             state.graph_steps += 1
             deps.tracer.event("node_start", node=name)  # lets a UI show which agent is working right now
@@ -388,6 +418,35 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
                 f"The Principal could not record decisions ({res.stop_reason}): {res.error}. "
                 "Findings are unreviewed; only the policy exclusions (from tool evidence) apply.",
                 PRINCIPAL,
+            )
+
+    # ---- a person approves / overrides the decisions ("review decisions" runs only) ----
+    def human_review(state: RunState) -> None:
+        """Pause (LangGraph ``interrupt``) with the proposed decisions; resume with the person's answers.
+
+        The checkpoint written before this node is durable (SQLite in the run folder), so the pause survives a
+        server restart: ``resume_agents`` rebuilds the graph and continues here with the answers."""
+        ctx = deps.ctx_for(state, PRINCIPAL)
+        policy(state, ctx)  # the reviewer sees the complete list, policy exclusions included
+        if state.human_review is None or state.human_review.status != "pending":
+            state.human_review = HumanReview(
+                requested_at=utcnow(), decision_ids=[d.id for d in state.decisions]
+            )
+        resolver = RefResolver(ctx.paths, state) if ctx.paths is not None else None
+        payload = review_payload(state, resolver.resolve if resolver else None)
+        deps.tracer.event("awaiting_review", n_decisions=len(payload["items"]))
+        save_state(state, deps.runs_root)
+        answer = interrupt(payload)  # first pass: raises and the run pauses; on resume: the person's answers
+        actions = [ReviewAction.model_validate(a) for a in (answer or {}).get("actions", [])]
+        added = apply_review(state, actions)
+        deps.tracer.event(
+            "human_review",
+            approved=sum(1 for a in actions if a.action == "approve"),
+            overridden=[d.column for d in added],
+        )
+        if added and state.plan is not None:
+            state.plan.notes.append(
+                "A reviewer overrode: " + ", ".join(f"{d.action} {d.column}" for d in added) + "."
             )
 
     # ---- feature engineer ----
@@ -512,6 +571,7 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
         "principal_plan": principal_plan,
         "data_auditor": data_auditor,
         "principal_review": principal_review,
+        "human_review": human_review,
         "feature_engineer": feature_engineer,
         "model_builder": model_builder,
         "explainer": explainer,
@@ -529,7 +589,49 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
     for src in ("intake", *nodes):
         g.add_conditional_edges(src, router, targets)
     g.add_edge("finish", END)
-    return g.compile()
+    return g.compile(checkpointer=checkpointer)
+
+
+# ======================================================================================================
+# durable checkpoints (the human-review pause survives a restart)
+# ======================================================================================================
+CHECKPOINT_FILE = "checkpoints.sqlite"
+
+
+def checkpoint_serde():
+    """LangGraph's serializer, allowed to rebuild only the RunState and the models / enums it is made of (all
+    defined in ``dsagent.core.state``); any other class in a checkpoint is refused."""
+    import enum
+    import inspect
+
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+    from pydantic import BaseModel
+
+    import dsagent.core.state as st
+
+    allowed = [
+        (st.__name__, name)
+        for name, obj in vars(st).items()
+        if inspect.isclass(obj)
+        and obj.__module__ == st.__name__
+        and issubclass(obj, (BaseModel, enum.Enum))
+    ]
+    return JsonPlusSerializer(allowed_msgpack_modules=allowed)
+
+
+@contextmanager
+def open_checkpointer(run_dir: Path) -> Iterator[Any]:
+    """A SQLite checkpointer in ``runs/<id>/checkpoints.sqlite`` (closed on exit)."""
+    import sqlite3
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(run_dir / CHECKPOINT_FILE), check_same_thread=False)
+    try:
+        yield SqliteSaver(conn, serde=checkpoint_serde())
+    finally:
+        conn.close()
 
 
 # ======================================================================================================
@@ -541,6 +643,8 @@ class RunResult:
     tracer: Tracer
     llm: LLMAdapter
     seconds: float
+    paused: bool = False  # waiting for a human review; continue with ``resume_agents``
+    review: dict[str, Any] | None = None  # what the reviewer is asked (the interrupt payload)
 
 
 def make_llm(
@@ -572,9 +676,11 @@ def run_agents(
     limits: RunLimits | None = None,
     implemented: Collection[str] = IMPLEMENTED_AGENTS,
     enable_cache: bool | None = None,
+    review_decisions: bool = False,
 ) -> RunResult:
     """Load the data, then run the graph. ``llm`` lets tests inject an adapter around a scripted
-    completion."""
+    completion. ``review_decisions=True`` pauses after the Principal's review until a person answers
+    (``resume_agents``); the pause is checkpointed to SQLite in the run folder."""
     t0 = time.perf_counter()
     runs_root = Path(runs_root)
     state, df = start_run(
@@ -588,15 +694,77 @@ def run_agents(
         run_id=run_id,
         auto_approve=auto_approve,
     )
+    state.review_decisions = review_decisions
     llm = llm or make_llm(profile, run_id=state.run_id, enable_cache=enable_cache)
     tracer = Tracer(RunPaths.for_run(state.run_id, runs_root).trace_jsonl)
     deps = RunDeps(
         llm=llm, tracer=tracer, runtime=AgentRuntime(llm, state, tracer), runs_root=runs_root, raw_df=df
     )
-    app = build_graph(deps, implemented)
-    cfg = {"recursion_limit": 4 * state.limits.agents.max_graph_steps + 10}
-    out = app.invoke({"run": state}, cfg)
+    if not review_decisions:  # the plain path: no checkpointer at all
+        out = build_graph(deps, implemented).invoke({"run": state}, _graph_config(state))
+        return _finish(out, llm, tracer, runs_root, t0)
+    with open_checkpointer(RunPaths.for_run(state.run_id, runs_root).dir) as saver:
+        app = build_graph(deps, implemented, checkpointer=saver)
+        out = app.invoke({"run": state}, _graph_config(state), durability="sync")
+        return _finish(out, llm, tracer, runs_root, t0)
+
+
+def resume_agents(
+    run_id: str,
+    answer: dict[str, Any],
+    *,
+    runs_root: str | Path = "runs",
+    profile: str | None = None,
+    llm: LLMAdapter | None = None,
+    implemented: Collection[str] = IMPLEMENTED_AGENTS,
+    enable_cache: bool | None = None,
+) -> RunResult:
+    """Continue a run paused for a human review with the person's ``answer`` (``{"actions": [...]}``). Works in
+    a new process: the graph state comes from the SQLite checkpoint, LLM accounting continues from the saved
+    usage. Validate the answer first (``core.review.validate_actions``); this applies it as given."""
+    from dsagent.llm.adapter import UsageSummary
+
+    t0 = time.perf_counter()
+    runs_root = Path(runs_root)
+    paths = RunPaths.for_run(run_id, runs_root)
+    if not (paths.dir / CHECKPOINT_FILE).exists():
+        raise ValueError(f"run {run_id} has no checkpoint to resume")
+    saved = load_state(run_id, runs_root)
+    llm = llm or make_llm(profile, run_id=run_id, enable_cache=enable_cache)
+    if saved.llm_usage:  # budgets and cost carry on from before the pause
+        llm.usage = UsageSummary.model_validate({**saved.llm_usage, "calls": []})
+    tracer = Tracer(paths.trace_jsonl)
+    deps = RunDeps(
+        llm=llm, tracer=tracer, runtime=AgentRuntime(llm, saved, tracer), runs_root=runs_root, raw_df=None
+    )
+    with open_checkpointer(paths.dir) as saver:
+        app = build_graph(deps, implemented, checkpointer=saver)
+        cfg = _graph_config(saved)
+        if not app.get_state(cfg).next:
+            raise ValueError(f"run {run_id} is not paused")
+        out = app.invoke(Command(resume=answer), cfg, durability="sync")
+        return _finish(out, llm, tracer, runs_root, t0)
+
+
+def _graph_config(state: RunState) -> dict[str, Any]:
+    return {
+        "recursion_limit": 4 * state.limits.agents.max_graph_steps + 10,
+        "configurable": {"thread_id": state.run_id},
+    }
+
+
+def _finish(out: dict[str, Any], llm: LLMAdapter, tracer: Tracer, runs_root: Path, t0: float) -> RunResult:
     final: RunState = out["run"]
     final.llm_usage = llm.usage.model_dump(exclude={"calls"})
+    pending = out.get("__interrupt__") or ()
+    if pending:
+        final.stop_reason = None  # paused, not stopped
+        if final.human_review is None or final.human_review.status != "pending":
+            final.human_review = HumanReview(
+                requested_at=utcnow(), decision_ids=[d.id for d in final.decisions]
+            )
     save_state(final, runs_root)
-    return RunResult(state=final, tracer=tracer, llm=llm, seconds=time.perf_counter() - t0)
+    return RunResult(
+        state=final, tracer=tracer, llm=llm, seconds=time.perf_counter() - t0, paused=bool(pending),
+        review=pending[0].value if pending else None,
+    )  # fmt: skip

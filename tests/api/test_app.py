@@ -485,3 +485,42 @@ def test_predict_rejects_a_file_with_missing_or_wrong_columns(client, rid, env):
 def test_predict_download_refuses_path_tricks(client, rid):
     assert client.get(f"/api/runs/{rid}/predictions/..%2Fstate.json").status_code in (400, 404)
     assert client.get(f"/api/runs/{rid}/predictions/nope_scored.csv").status_code == 404
+
+
+# ---- human review of the decisions (Phase 6) -------------------------------------------------------------------
+def test_review_decisions_pauses_then_resumes_through_the_api(env):
+    brains = env["brains"]
+    brains.append(PipelineBrain(leak_severity="high", review="none"))
+    client = TestClient(
+        create_app(
+            start_kwargs=lambda: {"llm": make_llm(brains.pop(0), "api"), "limits": small_limits()},
+            review_kwargs=lambda: {"llm": make_llm(PipelineBrain(leak_severity="high", review="none"), "api")},
+            web_dir=WEB,
+        )
+    )
+    r = client.post(
+        "/api/runs",
+        data={"goal": GOAL, "benchmark": "leaky_churn", "profile": "dev", "review_decisions": "true"},
+    )
+    assert r.status_code == 201, r.text
+    rid = r.json()["run_id"]
+    assert service.wait(rid, 900)
+    st = strict(client.get(f"/api/runs/{rid}/status"))
+    assert st["state"] == "awaiting_review"
+    assert not st["team"] or all(t["status"] != "skipped" for t in st["team"] if t["id"] in ("models", "critic"))
+    rv = strict(client.get(f"/api/runs/{rid}/review"))
+    assert rv["pending"] and rv["review_decisions"]
+    pol = next(i for i in rv["items"] if i["kind"] == "policy_exclusion" and i["column"] == LEAK)
+    # overriding the policy exclusion without a reason is refused, and the run stays paused
+    bad = client.post(f"/api/runs/{rid}/review", json={"actions": [{"decision_id": pol["decision_id"], "action": "override"}]})
+    assert bad.status_code == 422 and "needs a typed reason" in bad.json()["detail"]["problems"][0]
+    assert strict(client.get(f"/api/runs/{rid}/status"))["state"] == "awaiting_review"
+    ok = client.post(f"/api/runs/{rid}/review", json={"actions": [{"decision_id": pol["decision_id"], "action": "approve"}]})
+    assert ok.status_code == 202, ok.text
+    assert service.wait(rid, 900)
+    assert strict(client.get(f"/api/runs/{rid}/status"))["state"] == "finished"
+    res = strict(client.get(f"/api/runs/{rid}/results"))
+    assert LEAK in {b["column"] for b in res["kpis"]["leakage"]["blocked"]}
+    assert strict(client.get(f"/api/runs/{rid}/review"))["answered"]["actions"][0]["action"] == "approve"
+    # answering twice is refused
+    assert client.post(f"/api/runs/{rid}/review", json={"actions": []}).status_code == 400

@@ -52,6 +52,7 @@ AGENT_TO_GROUP = {
     "principal": "principal",
     "data_auditor": "auditor",
     "policy": "guard",
+    "user": "guard",  # a human reviewer's decisions sit with the leakage guard
     "feature_engineer": "features",
     "model_builder": "models",
     "explainer": "explain",
@@ -61,6 +62,7 @@ NODE_TO_GROUP = {
     "intake": "principal",
     "principal_plan": "principal",
     "principal_review": "principal",
+    "human_review": "guard",
     "data_auditor": "auditor",
     "feature_engineer": "features",
     "model_builder": "models",
