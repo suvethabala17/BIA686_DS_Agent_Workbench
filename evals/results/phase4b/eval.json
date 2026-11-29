@@ -1,0 +1,43 @@
+{
+  "eval_id": "phase4b",
+  "created": "2026-11-21T16:52:58+00:00",
+  "invocations": [
+    {
+      "at": "2026-11-21T16:52:58+00:00",
+      "profiles": [
+        "claude_dev"
+      ],
+      "datasets": [
+        "temporal_default"
+      ],
+      "repeats": 3,
+      "max_usd": 1.0,
+      "allow_fallback": false
+    },
+    {
+      "at": "2026-11-21T17:02:28+00:00",
+      "profiles": [
+        "claude_dev"
+      ],
+      "datasets": [
+        "injection_leak",
+        "leaky_churn"
+      ],
+      "repeats": 2,
+      "max_usd": 1.0,
+      "allow_fallback": false
+    },
+    {
+      "at": "2026-11-21T17:12:08+00:00",
+      "profiles": [
+        "claude_dev"
+      ],
+      "datasets": [
+        "clean_housing"
+      ],
+      "repeats": 1,
+      "max_usd": 1.0,
+      "allow_fallback": false
+    }
+  ]
+}

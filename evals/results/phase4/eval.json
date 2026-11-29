@@ -1,0 +1,70 @@
+{
+  "eval_id": "phase4",
+  "created": "2026-11-21T00:42:33+00:00",
+  "invocations": [
+    {
+      "at": "2026-11-21T00:42:33+00:00",
+      "profiles": [
+        "claude_dev"
+      ],
+      "datasets": [
+        "clean_housing",
+        "id_numeric",
+        "imbalanced_fraud",
+        "injection_leak",
+        "leaky_churn",
+        "messy_retail",
+        "temporal_default",
+        "ticket_multiclass"
+      ],
+      "repeats": 2,
+      "max_usd": 3.0,
+      "allow_fallback": false
+    },
+    {
+      "at": "2026-11-21T01:21:16+00:00",
+      "profiles": [
+        "claude"
+      ],
+      "datasets": [
+        "clean_housing",
+        "id_numeric",
+        "imbalanced_fraud",
+        "injection_leak",
+        "leaky_churn",
+        "messy_retail",
+        "temporal_default",
+        "ticket_multiclass"
+      ],
+      "repeats": 1,
+      "max_usd": 3.0,
+      "allow_fallback": false
+    },
+    {
+      "at": "2026-11-21T01:41:58+00:00",
+      "profiles": [
+        "backup"
+      ],
+      "datasets": [
+        "clean_housing",
+        "leaky_churn",
+        "temporal_default"
+      ],
+      "repeats": 1,
+      "max_usd": 3.0,
+      "allow_fallback": false
+    },
+    {
+      "at": "2026-11-21T01:49:33+00:00",
+      "profiles": [
+        "dev"
+      ],
+      "datasets": [
+        "leaky_churn"
+      ],
+      "repeats": 1,
+      "max_usd": 3.0,
+      "allow_fallback": false
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+﻿# Default resource limits for local runs (i5-8265U, ~12 GB RAM, no GPU).
+# The API may let a user lower these. Raise them only on bigger hardware.
+
+seed: 42
+
+data:
+  max_rows: 100000             # above this, sample (seeded) and add a RunState warning
+  sample_strategy: stratified  # stratified on target when classification, else random
+  max_columns: 500
+  max_upload_mb: 200
+
+split:
+  test_size: 0.2               # held-out test split, created ONCE at upload
+  stratify: true               # for classification targets
+  cv_folds: 5                  # CV happens on the train split only
+
+compute:
+  n_jobs: 2                    # sklearn / LightGBM / XGBoost / CatBoost thread_count / SHAP
+  device: cpu
+
+tuning:
+  optuna_max_trials: 50
+  optuna_timeout_s: 900        # hard stop per study
+  early_stopping_rounds: 50
+  agent_max_trials: 15         # Optuna trials an AGENT may request (the tool itself caps at 30)
+
+explain:
+  shap_max_rows: 2000          # SHAP computed on a sample of the train/validation split
+
+agents:
+  max_tool_calls_per_turn: 16  # tool calls (ok or rejected) one agent may make in a single turn
+  max_errors_per_turn: 5       # invalid/rejected calls and bad replies before the turn fails
+  max_attempts_per_step: 2     # whole-turn retries of one plan step before it is marked failed
+  max_llm_requests_per_run: 80 # hard LLM request budget for a run (the adapter counts them)
+  max_graph_steps: 24          # graph nodes executed per run
+  max_reopens: 1               # the Critic may reopen ONE earlier step per run
+  history_keep_exchanges: 2    # tool-loop history: the last N tool exchanges stay in full, older ones shrink
+  max_tool_result_tokens: 600  # cap on any single tool-result message sent to an LLM (~4 chars per token)
+
+sandbox:
+  timeout_s: 30
+  memory_limit_mb: 1024        # enforced by a psutil watchdog (no `resource` module on Windows)
+

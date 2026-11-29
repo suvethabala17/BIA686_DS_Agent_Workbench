@@ -1,0 +1,101 @@
+[project]
+name = "dsagent"
+version = "0.1.0"
+description = "BIA686 DS Agent Workbench: a multi-agent data science workbench (tools compute, agents decide)."
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+license = { text = "MIT" }
+authors = [{ name = "BIA686 DS Agent Workbench contributors" }]
+dependencies = [
+    # data
+    "polars>=2.1.0",
+    "fastexcel>=0.14.0",   # polars.read_excel engine (calamine)
+    "pandas>=3.1.1",
+    "duckdb>=2.0.0",
+    # modeling (no H2O)
+    "scikit-learn>=1.9.1",
+    "lightgbm>=4.7.0",
+    "xgboost>=3.4.1",
+    "catboost>=1.2.10",
+    "optuna>=5.1.0",
+    "shap>=0.54.1",
+    # charts
+    "plotly>=7.1.0",
+    # schemas / config
+    "pydantic>=2.14.3",
+    "pyyaml>=6.0.3",
+    "python-dotenv>=1.2.4",
+    # serving / UI
+    "fastapi>=0.163.2",
+    "uvicorn>=0.54.0",
+    "streamlit>=1.67.0",
+    # tracking
+    "mlflow>=3.18.0",
+    # LLM + orchestration
+    "litellm>=1.109.1",
+    "diskcache>=5.6.3",   # backend for LiteLLM disk response cache
+    "langgraph>=1.2.22",
+    # sandbox watchdog (memory cap on Windows, where `resource` is unavailable)
+    "psutil>=7.2.2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.5",
+    "xlsxwriter>=3.2.0",   # tests: write .xlsx fixtures
+]
+
+[build-system]
+requires = ["hatchling>=1.33.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dsagent"]
+
+[tool.uv]
+default-groups = ["dev"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q -m 'not slow and not live'"
+markers = [
+    "slow: takes more than ~10 s; excluded by default, run with `pytest -m slow`",
+    "live: calls the real LLM (dev profile, needs GROQ_API_KEY); excluded by default, run with `pytest -m live`",
+]
+filterwarnings = ["error::RuntimeWarning"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+extend-exclude = ["reference", "runs", "evals/results"]  # generated run output (incl. exported pipeline.py)
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.File", "fastapi.Form", "fastapi.Query"]  # FastAPI parameter markers
+
+[tool.ruff.lint.per-file-ignores]
+# prompts, inline CSS and tool-written sentences are long single-line strings
+"src/dsagent/agents/*.py" = ["E501"]
+"src/dsagent/tools/reporting.py" = ["E501"]
+"src/dsagent/tools/critique.py" = ["E501"]
+"src/dsagent/tools/export.py" = ["E501"]  # the generated pipeline.py template is long-lined text
+"src/dsagent/tools/classification.py" = ["E501"]
+"tests/tools/test_export.py" = ["E501"]
+"tests/tools/test_classification.py" = ["E501"]
+"tests/api/*.py" = ["E501"]
+"src/dsagent/api/*.py" = ["E501"]  # prose strings (plain-English templates)
+"src/dsagent/core/refs.py" = ["E501"]
+"src/dsagent/llm/adapter.py" = ["E501"]
+"scripts/run_agents.py" = ["E501"]  # wide console tables
+"scripts/run_evals.py" = ["E501"]  # usage examples in the docstring
+"src/dsagent/evals/*.py" = ["E501"]  # docstrings, report/scorecard markup and console text
+"tests/agents/*.py" = ["E501", "UP031"]  # scripted prompts and replies
+"ui/*.py" = ["E501"]  # inline CSS and HTML snippets
+"ui/views/*.py" = ["E501"]
+"tests/ui/*.py" = ["E501"]
+

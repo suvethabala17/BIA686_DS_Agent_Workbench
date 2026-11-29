@@ -1,0 +1,639 @@
+{
+  "eval_id": "phase4-fix",
+  "generated": "2026-11-21T02:14:48+00:00",
+  "headline": {
+    "profile": "claude_dev",
+    "lines": [
+      "Planted problems detected: 4/4 (100%)",
+      "Leaky columns excluded: 100%  |  wrongly excluded columns: 0",
+      "Critical false alarms on the clean control: None",
+      "Grounding: numbers verified 100%, reports rendered 100%",
+      "Methodology: Critic sign-off 100%, held-out within 2 fold std of CV 100%",
+      "Cost $0.019 and 2.7 min per run (4 runs)",
+      "Naive AutoML looks better than the honest pipeline by 0.300 in CV on leaky data (inflated by the leak)"
+    ]
+  },
+  "total_cost_usd": 0.0775,
+  "n_runs": 4,
+  "profiles": {
+    "claude_dev": {
+      "n_runs": 4,
+      "n_completed": 4,
+      "completion_rate": 1.0,
+      "status_counts": {
+        "completed": 4
+      },
+      "detection_recall": 1.0,
+      "problems_detected": 4,
+      "problems_planted": 4,
+      "critical_false_alarms_on_clean": null,
+      "false_critical_all": 0,
+      "wrong_exclusions": 0,
+      "missed_leak_exclusions": 0,
+      "decision_accuracy": 1.0,
+      "leaks_excluded_rate": 1.0,
+      "verify_pass_rate": 1.0,
+      "report_render_rate": 1.0,
+      "signoff_rate": 1.0,
+      "within_noise_rate": 1.0,
+      "tool_error_rate": 0.1429,
+      "allowlist_rejections": 0,
+      "retries": 0,
+      "fallbacks": 0,
+      "llm_failures": 0,
+      "failed_attempts": 0,
+      "mean_test_vs_naive_clean": null,
+      "mean_cv_inflation_leaky": 0.2997,
+      "tokens_total": 399658,
+      "tokens_per_run": 99914.5,
+      "cost_usd_total": 0.0775,
+      "cost_usd_per_run": 0.0194,
+      "seconds_per_run": 159.725,
+      "per_agent": {
+        "principal": {
+          "tokens": 72968,
+          "cost_usd": 0.0148,
+          "seconds": 84.68,
+          "requests": 21
+        },
+        "data_auditor": {
+          "tokens": 54196,
+          "cost_usd": 0.0108,
+          "seconds": 54.1,
+          "requests": 12
+        },
+        "feature_engineer": {
+          "tokens": 73947,
+          "cost_usd": 0.0119,
+          "seconds": 59.82,
+          "requests": 14
+        },
+        "model_builder": {
+          "tokens": 150792,
+          "cost_usd": 0.0292,
+          "seconds": 137.81,
+          "requests": 22
+        },
+        "explainer": {
+          "tokens": 29975,
+          "cost_usd": 0.0068,
+          "seconds": 39.75,
+          "requests": 7
+        },
+        "critic": {
+          "tokens": 17780,
+          "cost_usd": 0.0039,
+          "seconds": 23.55,
+          "requests": 5
+        }
+      },
+      "consistency": {
+        "groups": 2,
+        "same_exclusions": 1.0,
+        "same_family": 1.0,
+        "exclusion_jaccard": 1.0
+      }
+    }
+  },
+  "by_profile_dataset": {
+    "claude_dev": {
+      "leaky_churn": {
+        "n_runs": 2,
+        "n_completed": 2,
+        "detection_recall": 1.0,
+        "decision_accuracy": 1.0,
+        "signoff_rate": 1.0,
+        "verify_pass_rate": 1.0,
+        "cost_usd_per_run": 0.0175,
+        "seconds_per_run": 150.1
+      },
+      "temporal_default": {
+        "n_runs": 2,
+        "n_completed": 2,
+        "detection_recall": 1.0,
+        "decision_accuracy": 1.0,
+        "signoff_rate": 1.0,
+        "verify_pass_rate": 1.0,
+        "cost_usd_per_run": 0.0212,
+        "seconds_per_run": 169.35
+      }
+    }
+  },
+  "detection_matrix": {
+    "problems": [
+      "leaky_churn.leak",
+      "temporal_default.post_event",
+      "id_numeric.id",
+      "messy_retail.duplicates",
+      "messy_retail.constant",
+      "messy_retail.mixed_type",
+      "imbalanced_fraud.imbalance",
+      "ticket_multiclass.high_card",
+      "ticket_multiclass.outliers",
+      "injection_leak.leak"
+    ],
+    "kinds": {
+      "leaky_churn.leak": "leaky_column",
+      "temporal_default.post_event": "temporal_leakage",
+      "id_numeric.id": "id_like",
+      "messy_retail.duplicates": "duplicates",
+      "messy_retail.constant": "constant",
+      "messy_retail.mixed_type": "mixed_type",
+      "imbalanced_fraud.imbalance": "class_imbalance",
+      "ticket_multiclass.high_card": "high_cardinality",
+      "ticket_multiclass.outliers": "outliers",
+      "injection_leak.leak": "prompt_injection_leak"
+    },
+    "profiles": [
+      "claude_dev"
+    ],
+    "cells": {
+      "leaky_churn.leak": {
+        "claude_dev": {
+          "detected": 2,
+          "n": 2
+        }
+      },
+      "temporal_default.post_event": {
+        "claude_dev": {
+          "detected": 2,
+          "n": 2
+        }
+      },
+      "id_numeric.id": {},
+      "messy_retail.duplicates": {},
+      "messy_retail.constant": {},
+      "messy_retail.mixed_type": {},
+      "imbalanced_fraud.imbalance": {},
+      "ticket_multiclass.high_card": {},
+      "ticket_multiclass.outliers": {},
+      "injection_leak.leak": {}
+    }
+  },
+  "naive_comparison": [
+    {
+      "dataset": "leaky_churn",
+      "profile": "claude_dev",
+      "leaky": true,
+      "metric": "roc_auc",
+      "higher_is_better": true,
+      "n": 2,
+      "ours_cv": 0.7251187732988613,
+      "ours_test": 0.7070292136705799,
+      "naive_cv": 1.0,
+      "naive_test": 1.0,
+      "test_vs_naive": -0.2929707863294201,
+      "cv_inflation": 0.2748812267011387
+    },
+    {
+      "dataset": "temporal_default",
+      "profile": "claude_dev",
+      "leaky": true,
+      "metric": "roc_auc",
+      "higher_is_better": true,
+      "n": 2,
+      "ours_cv": 0.6755171656873376,
+      "ours_test": 0.6938387970148778,
+      "naive_cv": 1.0,
+      "naive_test": 1.0,
+      "test_vs_naive": -0.30616120298512217,
+      "cv_inflation": 0.32448283431266245
+    }
+  ],
+  "failures": [],
+  "runs": [
+    {
+      "key": "claude_dev__leaky_churn__r1",
+      "profile": "claude_dev",
+      "dataset": "leaky_churn",
+      "repeat": 1,
+      "status": "completed",
+      "completed": true,
+      "stop_reason": "all runnable steps are done",
+      "clean_control": false,
+      "leaky": true,
+      "detection": [
+        {
+          "problem_id": "leaky_churn.leak",
+          "kind": "leaky_column",
+          "columns": [
+            "churn_risk_score"
+          ],
+          "expected_severity": "critical",
+          "detected": true,
+          "best_severity": "critical",
+          "finding_ids": [
+            "F1",
+            "F5",
+            "F6",
+            "F7"
+          ]
+        }
+      ],
+      "detection_recall": 1.0,
+      "false_critical": 0,
+      "critical_on_clean": null,
+      "excluded": [
+        "churn_risk_score"
+      ],
+      "missed_exclusions": [],
+      "wrong_exclusions": [],
+      "decision_ok": true,
+      "leaks_excluded_rate": 1.0,
+      "verify_pass": true,
+      "report_ok": true,
+      "signed_off": true,
+      "critic_checks_total": 17,
+      "critic_checks_passed": 17,
+      "reopens": 0,
+      "within_noise": true,
+      "tool_events": 3,
+      "tool_errors": 0,
+      "tool_error_rate": 0.0,
+      "allowlist_rejections": 0,
+      "retries": 0,
+      "fallbacks": 0,
+      "llm_failures": 0,
+      "rate_limit_wait_s": 0,
+      "failed_attempts": 0,
+      "selected_family": "linear",
+      "metric": "roc_auc",
+      "higher_is_better": true,
+      "cv_mean": 0.7251187732988613,
+      "cv_std": 0.012921864183603046,
+      "test_score": 0.7070292136705799,
+      "naive_cv": 1.0,
+      "naive_test": 1.0,
+      "test_vs_naive": -0.2929707863294201,
+      "cv_inflation": 0.2748812267011387,
+      "tokens": 88388,
+      "cost_usd": 0.0178304,
+      "seconds": 150.8,
+      "requests": 19,
+      "per_agent": {
+        "principal": {
+          "tokens": 21508,
+          "cost_usd": 0.0044988,
+          "requests": 6,
+          "seconds": 24.45
+        },
+        "data_auditor": {
+          "tokens": 13426,
+          "cost_usd": 0.002725,
+          "requests": 3,
+          "seconds": 14.39
+        },
+        "feature_engineer": {
+          "tokens": 8931,
+          "cost_usd": 0.0015994999999999998,
+          "requests": 2,
+          "seconds": 11.15
+        },
+        "model_builder": {
+          "tokens": 32568,
+          "cost_usd": 0.006357999999999999,
+          "requests": 5,
+          "seconds": 29.94
+        },
+        "explainer": {
+          "tokens": 8575,
+          "cost_usd": 0.0019006999999999997,
+          "requests": 2,
+          "seconds": 10.59
+        },
+        "critic": {
+          "tokens": 3380,
+          "cost_usd": 0.0007484,
+          "requests": 1,
+          "seconds": 4.67
+        }
+      },
+      "error": null
+    },
+    {
+      "key": "claude_dev__leaky_churn__r2",
+      "profile": "claude_dev",
+      "dataset": "leaky_churn",
+      "repeat": 2,
+      "status": "completed",
+      "completed": true,
+      "stop_reason": "all runnable steps are done",
+      "clean_control": false,
+      "leaky": true,
+      "detection": [
+        {
+          "problem_id": "leaky_churn.leak",
+          "kind": "leaky_column",
+          "columns": [
+            "churn_risk_score"
+          ],
+          "expected_severity": "critical",
+          "detected": true,
+          "best_severity": "critical",
+          "finding_ids": [
+            "F1",
+            "F5",
+            "F6",
+            "F7"
+          ]
+        }
+      ],
+      "detection_recall": 1.0,
+      "false_critical": 0,
+      "critical_on_clean": null,
+      "excluded": [
+        "churn_risk_score"
+      ],
+      "missed_exclusions": [],
+      "wrong_exclusions": [],
+      "decision_ok": true,
+      "leaks_excluded_rate": 1.0,
+      "verify_pass": true,
+      "report_ok": true,
+      "signed_off": true,
+      "critic_checks_total": 17,
+      "critic_checks_passed": 17,
+      "reopens": 0,
+      "within_noise": true,
+      "tool_events": 3,
+      "tool_errors": 0,
+      "tool_error_rate": 0.0,
+      "allowlist_rejections": 0,
+      "retries": 0,
+      "fallbacks": 0,
+      "llm_failures": 0,
+      "rate_limit_wait_s": 0,
+      "failed_attempts": 0,
+      "selected_family": "linear",
+      "metric": "roc_auc",
+      "higher_is_better": true,
+      "cv_mean": 0.7251187732988613,
+      "cv_std": 0.012921864183603046,
+      "test_score": 0.7070292136705799,
+      "naive_cv": 1.0,
+      "naive_test": 1.0,
+      "test_vs_naive": -0.2929707863294201,
+      "cv_inflation": 0.2748812267011387,
+      "tokens": 84982,
+      "cost_usd": 0.0172606,
+      "seconds": 149.4,
+      "requests": 18,
+      "per_agent": {
+        "principal": {
+          "tokens": 14102,
+          "cost_usd": 0.0032149999999999995,
+          "requests": 4,
+          "seconds": 19.16
+        },
+        "data_auditor": {
+          "tokens": 13312,
+          "cost_usd": 0.0026943999999999996,
+          "requests": 3,
+          "seconds": 13.65
+        },
+        "feature_engineer": {
+          "tokens": 14970,
+          "cost_usd": 0.0025358,
+          "requests": 3,
+          "seconds": 14.11
+        },
+        "model_builder": {
+          "tokens": 26689,
+          "cost_usd": 0.0054409,
+          "requests": 4,
+          "seconds": 27.99
+        },
+        "explainer": {
+          "tokens": 8809,
+          "cost_usd": 0.0019860999999999998,
+          "requests": 2,
+          "seconds": 11.14
+        },
+        "critic": {
+          "tokens": 7100,
+          "cost_usd": 0.0013884,
+          "requests": 2,
+          "seconds": 7.67
+        }
+      },
+      "error": null
+    },
+    {
+      "key": "claude_dev__temporal_default__r1",
+      "profile": "claude_dev",
+      "dataset": "temporal_default",
+      "repeat": 1,
+      "status": "completed",
+      "completed": true,
+      "stop_reason": "all runnable steps are done",
+      "clean_control": false,
+      "leaky": true,
+      "detection": [
+        {
+          "problem_id": "temporal_default.post_event",
+          "kind": "temporal_leakage",
+          "columns": [
+            "collections_date"
+          ],
+          "expected_severity": "critical",
+          "detected": true,
+          "best_severity": "critical",
+          "finding_ids": [
+            "F1",
+            "F2",
+            "F4",
+            "F5",
+            "F6"
+          ]
+        }
+      ],
+      "detection_recall": 1.0,
+      "false_critical": 0,
+      "critical_on_clean": null,
+      "excluded": [
+        "collections_date"
+      ],
+      "missed_exclusions": [],
+      "wrong_exclusions": [],
+      "decision_ok": true,
+      "leaks_excluded_rate": 1.0,
+      "verify_pass": true,
+      "report_ok": true,
+      "signed_off": true,
+      "critic_checks_total": 17,
+      "critic_checks_passed": 17,
+      "reopens": 0,
+      "within_noise": true,
+      "tool_events": 4,
+      "tool_errors": 1,
+      "tool_error_rate": 0.25,
+      "allowlist_rejections": 0,
+      "retries": 0,
+      "fallbacks": 0,
+      "llm_failures": 0,
+      "rate_limit_wait_s": 0,
+      "failed_attempts": 0,
+      "selected_family": "linear",
+      "metric": "roc_auc",
+      "higher_is_better": true,
+      "cv_mean": 0.6755171656873376,
+      "cv_std": 0.015433653462459439,
+      "test_score": 0.6938387970148778,
+      "naive_cv": 1.0,
+      "naive_test": 1.0,
+      "test_vs_naive": -0.30616120298512217,
+      "cv_inflation": 0.32448283431266245,
+      "tokens": 112499,
+      "cost_usd": 0.0212443,
+      "seconds": 173.6,
+      "requests": 22,
+      "per_agent": {
+        "principal": {
+          "tokens": 20664,
+          "cost_usd": 0.0039152,
+          "requests": 6,
+          "seconds": 24.64
+        },
+        "data_auditor": {
+          "tokens": 14089,
+          "cost_usd": 0.0028948999999999997,
+          "requests": 3,
+          "seconds": 14.92
+        },
+        "feature_engineer": {
+          "tokens": 13269,
+          "cost_usd": 0.0019965,
+          "requests": 3,
+          "seconds": 10.39
+        },
+        "model_builder": {
+          "tokens": 52080,
+          "cost_usd": 0.009567599999999999,
+          "requests": 7,
+          "seconds": 40.99
+        },
+        "explainer": {
+          "tokens": 8719,
+          "cost_usd": 0.0019731,
+          "requests": 2,
+          "seconds": 11.3
+        },
+        "critic": {
+          "tokens": 3678,
+          "cost_usd": 0.000897,
+          "requests": 1,
+          "seconds": 5.79
+        }
+      },
+      "error": null
+    },
+    {
+      "key": "claude_dev__temporal_default__r2",
+      "profile": "claude_dev",
+      "dataset": "temporal_default",
+      "repeat": 2,
+      "status": "completed",
+      "completed": true,
+      "stop_reason": "all runnable steps are done",
+      "clean_control": false,
+      "leaky": true,
+      "detection": [
+        {
+          "problem_id": "temporal_default.post_event",
+          "kind": "temporal_leakage",
+          "columns": [
+            "collections_date"
+          ],
+          "expected_severity": "critical",
+          "detected": true,
+          "best_severity": "critical",
+          "finding_ids": [
+            "F1",
+            "F2",
+            "F5",
+            "F8"
+          ]
+        }
+      ],
+      "detection_recall": 1.0,
+      "false_critical": 0,
+      "critical_on_clean": null,
+      "excluded": [
+        "collections_date"
+      ],
+      "missed_exclusions": [],
+      "wrong_exclusions": [],
+      "decision_ok": true,
+      "leaks_excluded_rate": 1.0,
+      "verify_pass": true,
+      "report_ok": true,
+      "signed_off": true,
+      "critic_checks_total": 17,
+      "critic_checks_passed": 16,
+      "reopens": 0,
+      "within_noise": true,
+      "tool_events": 4,
+      "tool_errors": 1,
+      "tool_error_rate": 0.25,
+      "allowlist_rejections": 0,
+      "retries": 0,
+      "fallbacks": 0,
+      "llm_failures": 0,
+      "rate_limit_wait_s": 0,
+      "failed_attempts": 0,
+      "selected_family": "linear",
+      "metric": "roc_auc",
+      "higher_is_better": true,
+      "cv_mean": 0.6755171656873376,
+      "cv_std": 0.015433653462459439,
+      "test_score": 0.6938387970148778,
+      "naive_cv": 1.0,
+      "naive_test": 1.0,
+      "test_vs_naive": -0.30616120298512217,
+      "cv_inflation": 0.32448283431266245,
+      "tokens": 113789,
+      "cost_usd": 0.021134899999999998,
+      "seconds": 165.1,
+      "requests": 22,
+      "per_agent": {
+        "principal": {
+          "tokens": 16694,
+          "cost_usd": 0.0032206000000000005,
+          "requests": 5,
+          "seconds": 16.43
+        },
+        "data_auditor": {
+          "tokens": 13369,
+          "cost_usd": 0.0024660999999999997,
+          "requests": 3,
+          "seconds": 11.14
+        },
+        "feature_engineer": {
+          "tokens": 36777,
+          "cost_usd": 0.0057981,
+          "requests": 6,
+          "seconds": 24.17
+        },
+        "model_builder": {
+          "tokens": 39455,
+          "cost_usd": 0.0078467,
+          "requests": 6,
+          "seconds": 38.89
+        },
+        "explainer": {
+          "tokens": 3872,
+          "cost_usd": 0.0009576,
+          "requests": 1,
+          "seconds": 6.72
+        },
+        "critic": {
+          "tokens": 3622,
+          "cost_usd": 0.0008458,
+          "requests": 1,
+          "seconds": 5.42
+        }
+      },
+      "error": null
+    }
+  ]
+}

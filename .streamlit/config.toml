@@ -1,0 +1,20 @@
+[theme]
+# Colors come from the chart palette (Okabe-Ito) so the app and the Plotly figures look like one product.
+base = "light"
+primaryColor = "#0072B2"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F3F6F9"
+textColor = "#1F2933"
+font = "sans serif"
+
+[server]
+headless = true
+runOnSave = false
+maxUploadSize = 200
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+showErrorDetails = "none"

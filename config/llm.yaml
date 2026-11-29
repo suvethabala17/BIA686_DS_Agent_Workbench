@@ -1,0 +1,104 @@
+# LLM configuration for dsagent.llm (the ONLY module that talks to LiteLLM).
+# Model strings use LiteLLM's "<provider>/<model>" convention.
+# Model choices verified against provider docs on 2026-11-17. Re-check before the final demo.
+#
+# Switch profile for a run:  scripts/run_agents.py --profile claude_dev|claude|dev|backup|offline
+
+active_profile: claude_dev     # default profile for every agent
+
+# If a call fails (rate limit after retries, auth error, provider down, key not set), the adapter moves to the
+# next profile in this list, logs a WARNING and records an LLM_FALLBACK warning in the RunState.
+# The profile a call starts from (--profile / active_profile / agent_profiles) always goes first; the others
+# follow in this order. "offline" (Ollama) is deliberately not in the chain: it is slow on CPU.
+fallback_order: [claude_dev, dev, backup]
+
+# Per-agent profile overrides, e.g.:
+#   principal: claude
+#   critic: claude
+agent_profiles: {}
+
+# Response cache (implemented in dsagent.llm.cache; LiteLLM's own cache crashes on hits in this
+# environment). Identical requests (same model + messages + tools + params) are served from disk,
+# so repeated runs don't burn quota. Cache hits cost nothing and are counted separately.
+# Turn off (scripts/run_agents.py --no-cache) when you want to MEASURE tokens, time and cost of a run.
+cache:
+  enabled: true
+  type: disk
+  dir: .cache/litellm
+  ttl_seconds: 604800          # 7 days
+
+retry:
+  max_retries: 4               # per profile, before falling back
+  base_delay_s: 2.0            # exponential backoff: base * 2**attempt (+ jitter)
+  max_delay_s: 60.0
+  timeout_s: 60.0
+
+# Client-side rate-limit guard (sliding 60 s window), per provider.
+# Keep these at or below the provider's published limits.
+providers:
+  groq:
+    api_key_env: GROQ_API_KEY
+    rpm: 28                    # free tier: 30 RPM / 1K RPD / 8K TPM / 200K TPD for gpt-oss-120b
+    tpm: 7500
+  gemini:
+    api_key_env: GEMINI_API_KEY
+    rpm: 8                     # conservative; check AI Studio > Rate limits for your account's free tier values
+    tpm: null
+  ollama:
+    api_key_env: null
+    api_base: http://localhost:11434
+    rpm: null                  # local, so no limit; it's slow on CPU, so keep max_tokens small
+    tpm: null
+  anthropic:
+    api_key_env: ANTHROPIC_API_KEY
+    rpm: 40
+    tpm: null
+
+# Cost: LiteLLM prices each call from its own model table. A model can also carry explicit
+# `price_in_per_mtok` / `price_out_per_mtok` (USD per million tokens), used only when LiteLLM has no price.
+profiles:
+  claude_dev:
+    # Development default: every agent (Principal and Critic included) on Haiku. Cheap and fast.
+    provider: anthropic
+    requires_env: ANTHROPIC_API_KEY
+    default: { model: anthropic/claude-haiku-5-5, temperature: 0.0, max_tokens: 2048 }
+    roles:
+      # the tuning turn interprets curves, Optuna AND the goal-target / calibration checks in one reply; at
+      # 2048 output tokens its submit call was cut off (live run 2026-11-28). Only generated tokens are billed.
+      model_builder: { model: anthropic/claude-haiku-5-5, temperature: 0.0, max_tokens: 4096 }
+
+  claude:
+    # Demo / final evaluations: Principal and Critic on Sonnet, specialists on Haiku.
+    provider: anthropic
+    requires_env: ANTHROPIC_API_KEY
+    default: { model: anthropic/claude-haiku-5-5, temperature: 0.0, max_tokens: 2048 }
+    roles:
+      principal: { model: anthropic/claude-sonnet-5-5, temperature: 0.0, max_tokens: 4096 }
+      critic:    { model: anthropic/claude-sonnet-5-5, temperature: 0.0, max_tokens: 4096 }
+      model_builder: { model: anthropic/claude-haiku-5-5, temperature: 0.0, max_tokens: 4096 }
+
+  dev:
+    # openai/gpt-oss-120b: Groq *production* (not preview) model with local+remote tool use.
+    # It doesn't support parallel tool calls. That's fine: agents then call tools one at a time (slower).
+    provider: groq
+    default: { model: groq/openai/gpt-oss-120b, temperature: 0.0, max_tokens: 2048 }
+    roles: {}
+
+  backup:
+    # gemini-3.5-flash-lite (checked against the AI Studio model list on 2026-11-17). We moved off
+    # gemini-3.8-flash: the name is valid, but on that date it answered 503 "high demand" or hung past 90 s
+    # with default thinking, and it rejects thinking level "minimal". Flash-Lite answers in ~1 s.
+    # reasoning_effort: minimal -> LiteLLM maps it to Gemini's lowest thinking level (a backup should be fast).
+    provider: gemini
+    default:
+      model: gemini/gemini-3.5-flash-lite
+      temperature: 0.0
+      max_tokens: 2048
+      params: { reasoning_effort: minimal }
+    roles: {}
+
+  offline:
+    # Requires a local Ollama install:  ollama pull qwen3:1.7b
+    provider: ollama
+    default: { model: ollama_chat/qwen3:1.7b, temperature: 0.0, max_tokens: 1024 }
+    roles: {}

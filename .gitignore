@@ -1,0 +1,72 @@
+# --- secrets ---
+.env
+.env.*
+!.env.example
+
+# --- reference clone (read-only, not ours) ---
+reference/
+
+# --- data files (never commit datasets) ---
+data/*
+!data/benchmarks/
+data/benchmarks/*
+!data/benchmarks/README.md
+!data/benchmarks/manifest.json
+*.csv
+*.tsv
+*.parquet
+*.feather
+*.arrow
+*.xlsx
+*.xls
+*.jsonl
+*.pkl
+*.pickle
+*.joblib
+*.npy
+*.npz
+# small hand-made test fixtures are allowed
+!tests/fixtures/**
+
+# --- run outputs / tracking ---
+# eval runs are large and regenerable; keep only each eval's eval.json / scorecard.json / scorecard.md
+evals/results/*/runs/
+evals/results/*/scorecard.html
+evals/results/real/
+*.log
+.claude/settings.local.json
+mlruns/
+mlartifacts/
+mlflow.db
+runs/
+artifacts/
+optuna*.db
+*.sqlite
+*.sqlite3
+catboost_info/
+
+# --- caches ---
+.cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
+.streamlit/secrets.toml
+
+# --- envs / build ---
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# --- OS / editor ---
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+

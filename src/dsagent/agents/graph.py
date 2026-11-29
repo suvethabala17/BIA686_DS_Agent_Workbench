@@ -1,0 +1,594 @@
+"""LangGraph orchestration of a run (ARCHITECTURE.md sections 2 and 4).
+
+Pipeline::
+
+    intake -> principal_plan -> data_auditor (profile, quality) -> principal_review
+           -> feature_engineer -> model_builder (modeling, tuning) -> explainer -> critic
+           -> ( reopen ONE step | final_evaluation ) -> report -> finish
+
+``route(state)`` is a PURE function of the RunState (plan step status, dependencies, attempts and budgets): no
+LLM, no keyword heuristics. It is the only thing deciding which node runs next; the graph just follows it. The
+Critic "reopens" a step simply by resetting statuses in the plan, so routing needs no special case: the same
+function sends the run back to the reopened step and forward again.
+
+Budgets enforced here (all from ``config/limits.yaml``, snapshotted in ``RunState.limits``): graph steps per
+run, attempts per plan step, LLM requests per run, reopens per run (``max_reopens``).
+
+Deviation from the architecture sketch: the LangGraph state is ``{"run": RunState}`` (one shared object),
+not the RunState fields themselves. Tools mutate and persist the RunState in place (outputs, ToolCallRecords,
+``state.json``), and LangGraph rebuilds a Pydantic state schema per node, which would silently detach the
+tools' object from the graph's. Nodes return the same object, so routing and tools always see one RunState.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Callable, Collection
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal, TypedDict
+
+import polars as pl
+from langgraph.graph import END, START, StateGraph
+
+from dsagent.agents.auditor import run_audit_step
+from dsagent.agents.common import call_tool, drop_findings_by
+from dsagent.agents.critic import CRITIC_SPEC, failed_critical, run_critique_step
+from dsagent.agents.explainer import run_explain_step
+from dsagent.agents.feature_engineer import run_feature_step, use_baseline_spec
+from dsagent.agents.model_builder import run_modeling_step, run_tuning_step
+from dsagent.agents.principal import (
+    PRINCIPAL_SPEC,
+    draft_to_plan,
+    fallback_narrative,
+    plan_run,
+    review_findings,
+    run_export,
+    run_final_evaluation,
+    write_report_narrative,
+)
+from dsagent.agents.runtime import AgentRuntime, TurnResult
+from dsagent.agents.tracing import Tracer
+from dsagent.core.config import RunLimits
+from dsagent.core.context import ToolContext
+from dsagent.core.metrics import get_metric
+from dsagent.core.paths import RunPaths
+from dsagent.core.plan import (
+    CRITIC,
+    DATA_AUDITOR,
+    EXPLAINER,
+    FEATURE_ENGINEER,
+    MODEL_BUILDER,
+    PRINCIPAL,
+    STEP_OWNER,
+    reopen_chain,
+)
+from dsagent.core.refs import RefError, RefResolver
+from dsagent.core.run import set_target_and_split, start_run
+from dsagent.core.state import PlanStep, Reopen, RunState, RunWarning, StepKind, save_state
+from dsagent.llm import LLMAdapter, load_llm_config
+from dsagent.tools.policy import apply_policy_exclusions
+from dsagent.tools.profiling import ProfileDatasetInput, profile_dataset
+from dsagent.tools.reporting import ReportError
+
+logger = logging.getLogger("dsagent.agents.graph")
+
+Route = Literal[
+    "principal_plan",
+    "data_auditor",
+    "principal_review",
+    "feature_engineer",
+    "model_builder",
+    "explainer",
+    "critic",
+    "final_evaluation",
+    "report",
+    "stop",
+]
+IMPLEMENTED_AGENTS: frozenset[str] = frozenset(
+    {PRINCIPAL, DATA_AUDITOR, FEATURE_ENGINEER, MODEL_BUILDER, EXPLAINER, CRITIC}
+)
+REVIEW_KINDS: frozenset[StepKind] = frozenset(
+    {StepKind.quality}
+)  # steps whose findings the Principal reviews
+NODE_FOR_KIND: dict[StepKind, str] = {
+    StepKind.profile: "data_auditor",
+    StepKind.quality: "data_auditor",
+    StepKind.features: "feature_engineer",
+    StepKind.modeling: "model_builder",
+    StepKind.tuning: "model_builder",
+    StepKind.explain: "explainer",
+    StepKind.critique: "critic",
+    StepKind.final_evaluation: "final_evaluation",
+    StepKind.report: "report",
+}
+
+
+# ======================================================================================================
+# routing: pure functions of RunState
+# ======================================================================================================
+def next_runnable_step(state: RunState) -> PlanStep | None:
+    """First step (in plan order) that is pending/reopened, has all dependencies done and attempts left."""
+    if state.plan is None:
+        return None
+    status = {s.id: s.status for s in state.plan.steps}
+    cap = state.limits.agents.max_attempts_per_step
+    for s in state.plan.steps:
+        if (
+            s.status in ("pending", "reopened")
+            and s.attempts < cap
+            and all(status.get(d) == "done" for d in s.depends_on)
+        ):
+            return s
+    return None
+
+
+def pending_reviews(state: RunState) -> list[PlanStep]:
+    """Finished steps whose findings the Principal has not reviewed yet."""
+    if state.plan is None:
+        return []
+    return [
+        s
+        for s in state.plan.steps
+        if s.kind in REVIEW_KINDS and s.status == "done" and s.id not in state.reviewed_steps
+    ]
+
+
+def budget_exhausted(state: RunState) -> str | None:
+    lim = state.limits.agents
+    if state.graph_steps >= lim.max_graph_steps:
+        return f"graph step budget reached ({lim.max_graph_steps})"
+    used = int((state.llm_usage or {}).get("requests", 0))
+    if used >= lim.max_llm_requests_per_run:
+        return f"LLM request budget reached ({lim.max_llm_requests_per_run})"
+    return None
+
+
+def route(state: RunState, implemented: Collection[str] = IMPLEMENTED_AGENTS) -> Route:
+    """Which node runs next. Pure: depends only on the RunState (and which agents exist)."""
+    if state.stop_reason is not None or budget_exhausted(state):
+        return "stop"
+    if state.plan is None:
+        return "principal_plan"
+    if state.plan.questions and state.dataset.target is None:
+        return "stop"  # blocked on the user: the target is still unknown
+    if pending_reviews(state):
+        return "principal_review"
+    step = next_runnable_step(state)
+    if step is None or step.agent not in implemented:
+        return "stop"
+    node = NODE_FOR_KIND.get(step.kind)
+    if node == "final_evaluation" and not state.critic_signoff:
+        return "stop"  # a failed critical check (no sign-off) blocks the final evaluation
+    return node or "stop"  # type: ignore[return-value]
+
+
+def describe_stop(state: RunState, implemented: Collection[str] = IMPLEMENTED_AGENTS) -> str:
+    """Human-readable reason the graph stopped (what ``route`` saw)."""
+    if state.stop_reason:
+        return state.stop_reason
+    if (why := budget_exhausted(state)) is not None:
+        return why
+    if state.plan is None:
+        return "no plan"
+    if state.plan.questions and state.dataset.target is None:
+        return "needs user input: " + " | ".join(state.plan.questions)
+    failed = [s for s in state.plan.steps if s.status == "failed"]
+    if failed:
+        return "step failed: " + ", ".join(f"{s.id} ({s.kind.value})" for s in failed)
+    step = next_runnable_step(state)
+    if step is not None and step.agent not in implemented:
+        return (
+            f"next step {step.id} ({step.kind.value}) belongs to {step.agent}, which is not implemented yet"
+        )
+    if step is not None and step.kind == StepKind.final_evaluation and not state.critic_signoff:
+        return "the final evaluation is blocked: the Critic has not signed off"
+    exhausted = [s for s in state.plan.steps if s.status in ("pending", "reopened")]
+    if exhausted and step is None:
+        return "attempts used up for: " + ", ".join(f"{s.id} ({s.kind.value})" for s in exhausted)
+    return "all runnable steps are done" if step is None else "stopped"
+
+
+# ======================================================================================================
+# dependencies shared by the nodes
+# ======================================================================================================
+@dataclass
+class RunDeps:
+    llm: LLMAdapter
+    tracer: Tracer
+    runtime: AgentRuntime
+    runs_root: Path
+    raw_df: pl.DataFrame | None  # loaded frame, only until the split exists; never shown to an agent
+    dataset_summary: str = ""
+    _train: ToolContext | None = None
+    _pre: ToolContext | None = None
+
+    def ctx_for(self, state: RunState, agent: str) -> ToolContext:
+        """Train-split context once a split exists; before that a schema-level pre-split context."""
+        if state.dataset.split is not None:
+            if self._train is None:
+                self._train = ToolContext.from_run(state, self.runs_root, agent=agent)
+            self._train.agent = agent
+            return self._train
+        if self._pre is None:
+            assert self.raw_df is not None, "no data loaded"
+            self._pre = ToolContext(
+                df=self.raw_df,
+                scope="pre_split",
+                time_column=state.dataset.time_column,
+                seed=state.limits.seed,
+                limits=state.limits,
+                agent=agent,
+                state=state,
+                paths=RunPaths.for_run(state.run_id, self.runs_root).ensure(),
+                columns=list(state.dataset.columns),
+            )
+        self._pre.agent = agent
+        return self._pre
+
+    def finish_split(self, state: RunState, target: str) -> None:
+        assert self.raw_df is not None
+        set_target_and_split(state, self.raw_df, target, runs_root=self.runs_root)
+        self.raw_df, self._pre = None, None  # from here on only the train split is used
+
+
+# ======================================================================================================
+# nodes
+# ======================================================================================================
+class GraphState(TypedDict):
+    run: RunState  # the one shared, mutable RunState (see the module docstring)
+
+
+def _warn(state: RunState, code: str, message: str, source: str) -> None:
+    state.warnings.append(RunWarning(code=code, message=message, source=source))
+    logger.warning("%s: %s", code, message)
+
+
+def reopen_reason_text(state: RunState, step: PlanStep, ctx: ToolContext) -> str | None:
+    """The Critic's reason (placeholders resolved) when ``step`` is the step it reopened and this is the rerun."""
+    hit = next((r for r in reversed(state.reopens) if r.step_id == step.id), None)
+    if hit is None or step.attempts != 1 or ctx.paths is None:
+        return None
+    try:
+        return RefResolver(ctx.paths, state).resolve(hit.reason)
+    except RefError:
+        return hit.reason
+
+
+def apply_reopen(state: RunState, kind: StepKind, reason: str) -> list[PlanStep]:
+    """Send ``kind`` back: that step becomes ``reopened``, everything after it ``pending`` again; findings of
+    the agents that will redo the work are dropped; the sign-off is withdrawn. Returns the affected steps."""
+    assert state.plan is not None
+    affected = reopen_chain(state.plan, kind)
+    target = next(s for s in state.plan.steps if s.kind == kind)
+    for s in affected:
+        s.status = "reopened" if s.id == target.id else "pending"
+        s.attempts = 0
+    drop_findings_by(state, {STEP_OWNER[s.kind] for s in affected})
+    state.critic_signoff = False
+    state.reopens.append(
+        Reopen(step_id=target.id, kind=kind, reason=reason, tool_call_index=len(state.tool_calls))
+    )
+    state.plan.notes.append(f"The Critic reopened '{kind.value}' (step {target.id}).")
+    return affected
+
+
+def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS):
+    """Compile the graph. Each node returns ``{"run": state}`` (the one shared RunState)."""
+
+    def node(name: str, fn: Callable[[RunState], None]) -> Callable[[GraphState], dict[str, Any]]:
+        def wrapped(gs: GraphState) -> dict[str, Any]:
+            state = gs["run"]
+            t0 = time.perf_counter()
+            state.graph_steps += 1
+            deps.tracer.event("node_start", node=name)  # lets a UI show which agent is working right now
+            try:
+                fn(state)
+            finally:
+                deps.tracer.event("node", node=name, seconds=round(time.perf_counter() - t0, 2))
+                save_state(state, deps.runs_root)
+            return {"run": state}
+
+        return wrapped
+
+    def attempt(state: RunState, step: PlanStep, agent: str, run: Callable[[], TurnResult]) -> TurnResult:
+        """One attempt at a plan step: bookkeeping, error containment, and the attempt budget."""
+        step.status, step.attempts = "running", step.attempts + 1
+        try:
+            res = run()
+        except Exception as exc:  # noqa: BLE001 - a crashing step must not take the whole run down
+            logger.exception("step %s (%s) raised", step.id, step.kind.value)
+            res = TurnResult(ok=False, stop_reason="exception", error=f"{type(exc).__name__}: {exc}"[:300])
+        if res.ok:
+            step.status = "done"
+            return res
+        cap = state.limits.agents.max_attempts_per_step
+        step.status = "failed" if step.attempts >= cap else "pending"
+        _warn(
+            state,
+            "STEP_ATTEMPT_FAILED",
+            f"{step.id} ({step.kind.value}) attempt {step.attempts}/{cap} failed: {res.stop_reason}: {res.error}",
+            agent,
+        )
+        return res
+
+    def current_step(state: RunState, kinds: Collection[StepKind]) -> PlanStep:
+        # the router only sends us to a node when its step is runnable
+        s = next_runnable_step(state)
+        assert s is not None and s.kind in kinds, f"router sent us to the wrong node for {s}"
+        return s
+
+    # ---- intake: split (when the target is known) and a tool-made dataset summary ----
+    def intake(state: RunState) -> None:
+        if state.goal.target:
+            deps.finish_split(state, state.goal.target)
+        ctx = deps.ctx_for(state, "intake")
+        out = profile_dataset(ctx, ProfileDatasetInput(top_k=3))
+        deps.dataset_summary = out.summary
+
+    # ---- principal: plan ----
+    def principal_plan(state: RunState) -> None:
+        ctx = deps.ctx_for(state, PRINCIPAL)
+        res, draft = plan_run(deps.runtime, state, ctx, ctx.df, deps.dataset_summary)
+        if draft is None:
+            state.stop_reason = f"planning failed ({res.stop_reason}): {res.error}"
+            return
+        plan = draft_to_plan(draft)
+        target = state.goal.target or draft.target
+        if state.goal.metric is None:
+            state.goal.metric = draft.metric
+        state.plan = plan
+        if target is not None and state.dataset.split is None:
+            deps.finish_split(state, target)
+        task = state.dataset.task_type
+        if state.goal.metric and task is not None:
+            try:
+                get_metric(state.goal.metric, task)
+            except KeyError as exc:
+                plan.notes.append(f"Metric {state.goal.metric!r} was dropped: {exc.args[0]}")
+                _warn(state, "METRIC_INVALID", str(exc.args[0]), "principal")
+                state.goal.metric = None
+
+    # ---- data auditor: one profile / quality step ----
+    def data_auditor(state: RunState) -> None:
+        step = current_step(state, {StepKind.profile, StepKind.quality})
+        ctx = deps.ctx_for(state, DATA_AUDITOR)
+        attempt(
+            state,
+            step,
+            DATA_AUDITOR,
+            lambda: run_audit_step(deps.runtime, state, step, ctx, deps.dataset_summary, battery=True),
+        )
+
+    # ---- principal: review the auditor's findings -> decisions ----
+    def policy(state: RunState, ctx: ToolContext) -> None:
+        """Deterministic exclusions from tool outputs (leakage, identifiers, constants). Idempotent."""
+        assert ctx.paths is not None
+        added = apply_policy_exclusions(state, ctx.paths)
+        if added:
+            deps.tracer.event(
+                "policy",
+                columns=[p.column for p in added],
+                kinds=[p.kind for p in added],
+                tools=[p.tool for p in added],
+            )
+
+    def principal_review(state: RunState) -> None:
+        steps = pending_reviews(state)
+        ctx = deps.ctx_for(state, PRINCIPAL)
+        policy(state, ctx)  # BEFORE the Principal looks: the guarantee does not depend on its judgement
+        res = review_findings(deps.runtime, state, ctx)
+        state.reviewed_steps.extend(s.id for s in steps)  # reviewed once, even if the turn failed (no loops)
+        if not res.ok:
+            _warn(
+                state,
+                "REVIEW_FAILED",
+                f"The Principal could not record decisions ({res.stop_reason}): {res.error}. "
+                "Findings are unreviewed; only the policy exclusions (from tool evidence) apply.",
+                PRINCIPAL,
+            )
+
+    # ---- feature engineer ----
+    def feature_engineer(state: RunState) -> None:
+        step = current_step(state, {StepKind.features})
+        ctx = deps.ctx_for(state, FEATURE_ENGINEER)
+        policy(state, ctx)  # safety net: also holds if the review step never ran
+        reason = reopen_reason_text(state, step, ctx) if step.attempts == 0 else None
+        res = attempt(
+            state, step, FEATURE_ENGINEER, lambda: run_feature_step(deps.runtime, state, step, ctx, reason)
+        )
+        if not res.ok and step.status == "failed":
+            # degrade gracefully: the plain baseline spec is always a valid feature set
+            use_baseline_spec(state)
+            step.status = "done"
+            _warn(
+                state,
+                "FEATURE_FALLBACK_BASELINE",
+                "The Feature Engineer could not finish; the plain baseline feature spec is used.",
+                FEATURE_ENGINEER,
+            )
+
+    # ---- model builder: modeling, then tuning ----
+    def model_builder(state: RunState) -> None:
+        step = current_step(state, {StepKind.modeling, StepKind.tuning})
+        ctx = deps.ctx_for(state, MODEL_BUILDER)
+        runner = run_modeling_step if step.kind == StepKind.modeling else run_tuning_step
+        attempt(state, step, MODEL_BUILDER, lambda: runner(deps.runtime, state, step, ctx))
+
+    # ---- explainer ----
+    def explainer(state: RunState) -> None:
+        step = current_step(state, {StepKind.explain})
+        ctx = deps.ctx_for(state, EXPLAINER)
+        attempt(state, step, EXPLAINER, lambda: run_explain_step(deps.runtime, state, step, ctx))
+
+    # ---- critic: checklists, then the verdict (sign off | reopen one step | block) ----
+    def critic(state: RunState) -> None:
+        step = current_step(state, {StepKind.critique})
+        ctx = deps.ctx_for(state, CRITIC)
+        holder: dict[str, Any] = {}
+
+        def run() -> TurnResult:
+            res, verdict, results = run_critique_step(deps.runtime, state, step, ctx)
+            holder["verdict"], holder["results"] = verdict, results
+            return res
+
+        res = attempt(state, step, CRITIC, run)
+        verdict = holder.get("verdict")
+        if not res.ok or verdict is None:
+            return
+        if verdict.verdict == "sign_off":
+            state.critic_signoff = True
+        elif verdict.verdict == "reopen":
+            kind = StepKind(verdict.reopen_step)
+            apply_reopen(state, kind, verdict.reason)
+        else:  # block
+            step.status = "failed"
+            ids = failed_critical(holder["results"])
+            state.stop_reason = (
+                f"The Critic blocked the final evaluation (failed critical checks: {', '.join(ids)})."
+            )
+            _warn(state, "CRITIC_BLOCKED", state.stop_reason, CRITIC)
+
+    # ---- final evaluation: ONE call, by the Principal, after sign-off ----
+    def final_evaluation(state: RunState) -> None:
+        step = current_step(state, {StepKind.final_evaluation})
+        ctx = deps.ctx_for(state, PRINCIPAL)
+
+        def run() -> TurnResult:
+            run_final_evaluation(state, ctx)
+            call_tool(ctx, CRITIC_SPEC, "leakage_checklist", stage="after_final")
+            try:  # the code export is an extra: it must never undo a finished final evaluation
+                run_export(state, ctx)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("pipeline export failed")
+                _warn(state, "EXPORT_FAILED", f"pipeline.py could not be generated: {exc}"[:300], PRINCIPAL)
+            return TurnResult(ok=True, stop_reason="submitted")
+
+        res = attempt(state, step, PRINCIPAL, run)
+        if not res.ok:
+            # the test split may already be burned: never retry the final evaluation
+            step.status, step.attempts = "failed", state.limits.agents.max_attempts_per_step
+            state.stop_reason = f"The final evaluation failed: {res.error}"
+
+    # ---- report: the Principal fills the template ----
+    def report(state: RunState) -> None:
+        step = current_step(state, {StepKind.report})
+        ctx = deps.ctx_for(state, PRINCIPAL)
+
+        def run() -> TurnResult:
+            res, narrative = write_report_narrative(deps.runtime, state, ctx)
+            if narrative is None:
+                _warn(
+                    state,
+                    "REPORT_TEXT_FALLBACK",
+                    f"The Principal's report text failed ({res.stop_reason}: {res.error}); a template summary is used.",
+                    PRINCIPAL,
+                )
+                narrative = fallback_narrative(state, ctx)
+            try:
+                call_tool(ctx, PRINCIPAL_SPEC, "render_report", **narrative.model_dump())
+            except ReportError as exc:
+                return TurnResult(ok=False, stop_reason="report_error", error=str(exc)[:300])
+            return TurnResult(ok=True, stop_reason="submitted")
+
+        attempt(state, step, PRINCIPAL, run)
+
+    def finish(state: RunState) -> None:
+        state.stop_reason = describe_stop(state, implemented)
+
+    def router(gs: GraphState) -> str:
+        return route(gs["run"], implemented)
+
+    nodes: dict[str, Callable[[RunState], None]] = {
+        "principal_plan": principal_plan,
+        "data_auditor": data_auditor,
+        "principal_review": principal_review,
+        "feature_engineer": feature_engineer,
+        "model_builder": model_builder,
+        "explainer": explainer,
+        "critic": critic,
+        "final_evaluation": final_evaluation,
+        "report": report,
+    }
+    g = StateGraph(GraphState)
+    g.add_node("intake", node("intake", intake))
+    for name, fn in nodes.items():
+        g.add_node(name, node(name, fn))
+    g.add_node("finish", node("finish", finish))
+    targets = {n: n for n in nodes} | {"stop": "finish"}
+    g.add_edge(START, "intake")
+    for src in ("intake", *nodes):
+        g.add_conditional_edges(src, router, targets)
+    g.add_edge("finish", END)
+    return g.compile()
+
+
+# ======================================================================================================
+# entry point
+# ======================================================================================================
+@dataclass
+class RunResult:
+    state: RunState
+    tracer: Tracer
+    llm: LLMAdapter
+    seconds: float
+
+
+def make_llm(
+    profile: str | None = None, *, run_id: str | None = None, enable_cache: bool | None = None, **kw: Any
+) -> LLMAdapter:
+    """The run's LLM adapter. ``profile`` (e.g. ``claude_dev``) becomes the default profile for every agent;
+    ``None`` uses ``active_profile`` from ``config/llm.yaml``. ``enable_cache=False`` turns the response cache
+    off (use it when measuring tokens, time and cost)."""
+    cfg = load_llm_config()
+    if profile:
+        if profile not in cfg.profiles:
+            raise ValueError(f"Unknown LLM profile {profile!r}. Known: {sorted(cfg.profiles)}")
+        cfg.active_profile = profile
+    return LLMAdapter(cfg, run_id=run_id, enable_cache=enable_cache, **kw)
+
+
+def run_agents(
+    data: str | Path,
+    goal: str,
+    *,
+    target: str | None = None,
+    metric: str | None = None,
+    time_column: str | None = None,
+    profile: str | None = None,
+    runs_root: str | Path = "runs",
+    run_id: str | None = None,
+    auto_approve: bool = True,
+    llm: LLMAdapter | None = None,
+    limits: RunLimits | None = None,
+    implemented: Collection[str] = IMPLEMENTED_AGENTS,
+    enable_cache: bool | None = None,
+) -> RunResult:
+    """Load the data, then run the graph. ``llm`` lets tests inject an adapter around a scripted
+    completion."""
+    t0 = time.perf_counter()
+    runs_root = Path(runs_root)
+    state, df = start_run(
+        data,
+        goal=goal,
+        target=target,
+        metric=metric,
+        time_column=time_column,
+        runs_root=runs_root,
+        limits=limits,
+        run_id=run_id,
+        auto_approve=auto_approve,
+    )
+    llm = llm or make_llm(profile, run_id=state.run_id, enable_cache=enable_cache)
+    tracer = Tracer(RunPaths.for_run(state.run_id, runs_root).trace_jsonl)
+    deps = RunDeps(
+        llm=llm, tracer=tracer, runtime=AgentRuntime(llm, state, tracer), runs_root=runs_root, raw_df=df
+    )
+    app = build_graph(deps, implemented)
+    cfg = {"recursion_limit": 4 * state.limits.agents.max_graph_steps + 10}
+    out = app.invoke({"run": state}, cfg)
+    final: RunState = out["run"]
+    final.llm_usage = llm.usage.model_dump(exclude={"calls"})
+    save_state(final, runs_root)
+    return RunResult(state=final, tracer=tracer, llm=llm, seconds=time.perf_counter() - t0)
