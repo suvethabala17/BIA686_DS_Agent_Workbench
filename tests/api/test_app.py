@@ -437,3 +437,51 @@ def test_confusion_matrix_puts_counts_and_shares_on_separate_lines(client, rid):
     cell = cm["data"][0]["text"][0][0]
     count, share = cell.split("<br>")
     assert count.startswith("<b>") and share.endswith("of true")
+
+
+# ---- the saved model and scoring new data (Phase 6) ----------------------------------------------------------
+def test_finished_run_saved_a_model_card(client, rid):
+    card = strict(client.get(f"/api/runs/{rid}/model"))
+    assert card["target"] == "churned" and card["task_type"] == "binary"
+    assert card["test_score"] is not None and card["threshold"] is not None
+    assert LEAK in {e["column"] for e in card["excluded"]}  # the policy exclusion is recorded with its reason
+    assert LEAK not in {f["name"] for f in card["features"]}
+
+
+def test_predict_scores_rows_and_offers_a_download(client, rid, env):
+    import polars as pl
+
+    rows = pl.read_csv(env["bench"] / "leaky_churn.csv").head(12).drop("churned")
+    buf = io.BytesIO()
+    rows.write_csv(buf)
+    r = client.post(f"/api/runs/{rid}/predict", files={"file": ("new.csv", buf.getvalue(), "text/csv")})
+    assert r.status_code == 200, r.text
+    doc = strict(r)
+    assert doc["n_rows"] == 12 and len(doc["rows"]) == 12 and doc["n_explained"] == 12
+    first = doc["rows"][0]
+    assert first["prediction"] in ("0", "1") and first["decision"] in ("0", "1")
+    assert 0 <= first["probability"] <= 1 and len(first["reasons"]) == 3
+    assert all(x["column"] != LEAK for row in doc["rows"] for x in row["reasons"])
+    csv = client.get(doc["download_url"])
+    assert csv.status_code == 200 and csv.headers["content-type"].startswith("text/csv")
+    header = csv.text.splitlines()[0]
+    assert "prediction" in header and "decision" in header and "reason_1" in header
+
+
+def test_predict_rejects_a_file_with_missing_or_wrong_columns(client, rid, env):
+    import polars as pl
+
+    rows = pl.read_csv(env["bench"] / "leaky_churn.csv").head(5).drop(["churned", "contract"])
+    rows = rows.with_columns(pl.lit("many").alias("support_calls"))
+    buf = io.BytesIO()
+    rows.write_csv(buf)
+    r = client.post(f"/api/runs/{rid}/predict", files={"file": ("bad.csv", buf.getvalue(), "text/csv")})
+    assert r.status_code == 422
+    problems = r.json()["detail"]["problems"]
+    assert "missing column 'contract'" in problems
+    assert any("'support_calls' should hold numbers" in p for p in problems)
+
+
+def test_predict_download_refuses_path_tricks(client, rid):
+    assert client.get(f"/api/runs/{rid}/predictions/..%2Fstate.json").status_code in (400, 404)
+    assert client.get(f"/api/runs/{rid}/predictions/nope_scored.csv").status_code == 404

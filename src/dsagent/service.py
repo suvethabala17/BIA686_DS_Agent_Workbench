@@ -1244,6 +1244,62 @@ def load_results(run_id: str) -> RunResults:
     )
 
 
+# ======================================================================================================
+# the saved model: card and scoring new data (Phase 6)
+# ======================================================================================================
+SCORE_PREVIEW_ROWS = 200
+
+
+def model_card(run_id: str) -> dict[str, Any] | None:
+    """The run's ``model_card.json`` as plain JSON, or None when no model was saved."""
+    from dsagent.tools.scoring import MODEL_DIR, ScoringError, card_summary, load_card
+
+    try:
+        return card_summary(load_card(_paths(run_id).dir / MODEL_DIR))
+    except ScoringError:
+        return None
+
+
+def score_file(run_id: str, filename: str, data: bytes) -> dict[str, Any]:
+    """Score an uploaded file with the run's saved model. Stores the upload and the scored CSV under
+    ``runs/<id>/scoring/`` and returns the result (rows capped at ``SCORE_PREVIEW_ROWS``) plus the scored
+    file's name. Raises ``tools.scoring.ScoringError`` for schema problems (missing / wrong-type columns)."""
+    from dsagent.tools.scoring import MODEL_DIR, SCORING_DIR, ScoreInput, score_new_data
+
+    paths = _paths(run_id)
+    suffix = Path(filename).suffix.lower()
+    if suffix not in SUPPORTED_SUFFIXES:
+        raise ServiceError(f"unsupported file type {suffix!r}; use CSV, Parquet or Excel")
+    folder = paths.dir / SCORING_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = f"{datetime.now(UTC):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:4]}"
+    safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in Path(filename).stem)[:60] or "data"
+    src = folder / f"{stamp}_{safe}{suffix}"
+    src.write_bytes(data)
+    out_name = f"{stamp}_{safe}_scored.csv"
+    res = score_new_data(
+        ScoreInput(model_dir=str(paths.dir / MODEL_DIR), data_path=str(src), out_path=str(folder / out_name))
+    )
+    doc = res.model_dump()
+    doc["rows"] = doc["rows"][:SCORE_PREVIEW_ROWS]
+    doc["preview_rows"] = len(doc["rows"])
+    doc["download"] = out_name
+    doc["input_preview"] = pl.read_csv(
+        folder / out_name, n_rows=SCORE_PREVIEW_ROWS, infer_schema_length=0
+    ).rows(named=True)  # the uploaded columns, as text, next to the predictions
+    return doc
+
+
+def scored_file(run_id: str, name: str) -> Path | None:
+    """Path of a scored CSV under ``runs/<id>/scoring/`` (None if absent; names with a path are refused)."""
+    from dsagent.tools.scoring import SCORING_DIR
+
+    if name != Path(name).name or not name.endswith("_scored.csv"):
+        raise ServiceError("bad file name")
+    p = _paths(run_id).dir / SCORING_DIR / name
+    return p if p.is_file() else None
+
+
 def read_run_file(run_id: str, name: str) -> bytes | None:
     """Bytes of ``report.md`` / ``report.html`` / ``state.json`` for a download button (None if absent)."""
     if name not in ("report.md", "report.html", "state.json", "trace.jsonl"):
@@ -1403,7 +1459,10 @@ __all__ = [
     "list_runs",
     "load_eval",
     "load_results",
+    "model_card",
     "read_run_file",
+    "score_file",
+    "scored_file",
     "results_version",
     "chart_palette",
     "save_upload",

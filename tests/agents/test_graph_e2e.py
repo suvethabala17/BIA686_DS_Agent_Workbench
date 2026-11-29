@@ -145,7 +145,12 @@ def test_held_out_split_is_read_exactly_once_and_only_by_the_final_evaluation(fu
     assert tools.count(("final_holdout_evaluation", "principal")) == 1
     # after the final evaluation only the after-final leakage check, the code export and the report ran
     i = tools.index(("final_holdout_evaluation", "principal"))
-    assert [t for t, _ in tools[i + 1 :]] == ["leakage_checklist", "export_pipeline_code", "render_report"]
+    assert [t for t, _ in tools[i + 1 :]] == [
+        "leakage_checklist",
+        "save_final_model",  # reuses the model the final evaluation refit; never reads the test split again
+        "export_pipeline_code",
+        "render_report",
+    ]
     assert (root / "e2e" / "export" / "pipeline.py").exists()  # no test-split access needed for the export
     assert load_state("e2e", root).dataset.split.final_eval_done is True
 

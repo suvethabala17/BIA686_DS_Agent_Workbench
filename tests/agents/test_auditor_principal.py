@@ -1,4 +1,4 @@
-﻿"""Data Auditor and Principal turns with a scripted LLM: evidence is checked, decisions need evidence."""
+"""Data Auditor and Principal turns with a scripted LLM: evidence is checked, decisions need evidence."""
 
 from __future__ import annotations
 
@@ -47,7 +47,8 @@ def test_principal_allowlist_has_planning_tools_plus_the_two_it_runs_itself():
         "list_metrics_for_task",
         "final_holdout_evaluation",  # once, after the Critic's sign-off (called by the graph)
         "render_report",  # fills the report template
-            "export_pipeline_code",  # writes pipeline.py after the final evaluation
+        "export_pipeline_code",  # writes pipeline.py after the final evaluation
+        "save_final_model",  # saves the refit pipeline + model card after the final evaluation (Phase 6)
     }
     assert all(t in TOOL_REGISTRY for t in PRINCIPAL_SPEC.allowed_tools)
 

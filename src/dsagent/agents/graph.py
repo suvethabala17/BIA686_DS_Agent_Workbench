@@ -46,6 +46,7 @@ from dsagent.agents.principal import (
     review_findings,
     run_export,
     run_final_evaluation,
+    run_save_model,
     write_report_narrative,
 )
 from dsagent.agents.runtime import AgentRuntime, TurnResult
@@ -456,9 +457,16 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
         ctx = deps.ctx_for(state, PRINCIPAL)
 
         def run() -> TurnResult:
-            run_final_evaluation(state, ctx)
+            fe = run_final_evaluation(state, ctx)
             call_tool(ctx, CRITIC_SPEC, "leakage_checklist", stage="after_final")
-            try:  # the code export is an extra: it must never undo a finished final evaluation
+            try:  # saving the model is an extra: it must never undo a finished final evaluation
+                run_save_model(state, ctx, fe.output_id or "")
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("saving the final model failed")
+                _warn(
+                    state, "MODEL_SAVE_FAILED", f"The final model could not be saved: {exc}"[:300], PRINCIPAL
+                )
+            try:  # the code export is an extra too
                 run_export(state, ctx)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("pipeline export failed")

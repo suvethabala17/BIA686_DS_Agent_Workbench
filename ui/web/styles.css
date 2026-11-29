@@ -276,3 +276,10 @@ body:not(.log-open) .drawer{bottom:54px}
 .log{position:relative;z-index:16}  /* above the icon rail when expanded on a short screen */
 @media (max-width:1400px) and (max-height:800px){.agent{padding:3px 0}.a-ico{width:28px;height:28px}.team-prog{margin-bottom:6px}.agent + .agent::before{top:-4px;height:4px}}
 
+
+/* ---- Score new data (Phase 6) ---- */
+.chip.pos{background:rgba(255,107,107,.15);color:var(--pos)}.chip.neg{background:rgba(90,162,255,.15);color:var(--neg)}
+.tscroll{max-height:560px;overflow:auto;border-radius:8px}
+.tscroll .t th{position:sticky;top:0;background:var(--panel2);z-index:1}
+.gcard.bad{border-color:rgba(255,107,107,.55)}
+ul.problems{margin:6px 0 0 18px;padding:0;color:var(--red);line-height:1.7}

@@ -241,6 +241,35 @@ def create_app(
             headers={"Content-Disposition": f'attachment; filename="dsagent-{short}.zip"'},
         )
 
+    # ---- the saved model: card, scoring new data (Phase 6) ----
+    @app.get("/api/runs/{run_id}/model")
+    def model(run_id: str) -> Response:
+        card = service.model_card(_key(run_id))
+        if card is None:
+            raise HTTPException(404, "this run has no saved model (its final evaluation did not run)")
+        return _ok(card)
+
+    @app.post("/api/runs/{run_id}/predict")
+    async def predict(run_id: str, file: UploadFile = File(...)) -> Response:
+        from dsagent.tools.scoring import ScoringError
+
+        data = await file.read()
+        if len(data) > max_mb * 1024 * 1024:
+            raise HTTPException(413, f"file is larger than {max_mb} MB")
+        try:
+            doc = service.score_file(_key(run_id), file.filename or "data.csv", data)
+        except ScoringError as exc:
+            return _ok({"detail": {"message": str(exc), "problems": exc.problems}}, 422)
+        doc["download_url"] = f"/api/runs/{run_id}/predictions/{doc['download']}"
+        return _ok(doc)
+
+    @app.get("/api/runs/{run_id}/predictions/{name}")
+    def predictions(run_id: str, name: str) -> Response:
+        path = service.scored_file(_key(run_id), name)
+        if path is None:
+            raise HTTPException(404, "no such scored file")
+        return FileResponse(path, media_type="text/csv", filename=name)
+
     # ---- evals ----
     @app.get("/api/evals")
     def evals() -> Response:

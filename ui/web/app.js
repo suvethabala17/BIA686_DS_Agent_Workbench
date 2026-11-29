@@ -185,7 +185,7 @@ async function startRun() {
 function selectRun(key) {
   clearTimeout(S.timer);
   S.goalShown = false;
-  Object.assign(S, { runKey: key, status: null, results: null, events: [], seen: new Set(), cursor: "0.0", sig: "", filter: null, drawer: null, thr: null, curveIdx: 0 });
+  Object.assign(S, { runKey: key, status: null, results: null, events: [], seen: new Set(), cursor: "0.0", sig: "", filter: null, drawer: null, thr: null, curveIdx: 0, card: undefined, scored: null });
   render(); tick();
 }
 
@@ -357,7 +357,73 @@ function renderPanel() {
   document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === S.tab));
   if (S.tab === "eval") return renderEval();
   if (!r) { p.innerHTML = waiting("Loading…"); return; }
-  ({ diag: renderDiag, audit: renderAudit, models: renderModels, code: renderCode, report: renderReport }[S.tab] || renderDiag)(r, p);
+  ({ diag: renderDiag, audit: renderAudit, models: renderModels, code: renderCode, report: renderReport, score: renderScore }[S.tab] || renderDiag)(r, p);
+}
+
+/* ---------- Score new data (Phase 6): the saved model scores an uploaded file ---------- */
+async function renderScore(r, p) {
+  const key = S.runKey;
+  const done = !!(S.status && S.status.done);
+  if (S.card === undefined || S.cardKey !== key || (S.card === null && done && !S.cardDone)) {
+    p.innerHTML = waiting("Loading the saved model…");
+    S.cardKey = key; S.cardDone = done;
+    try { S.card = await api(`/api/runs/${key}/model`); } catch { S.card = null; }
+    if (key !== S.runKey || S.tab !== "score") return;
+  }
+  const c = S.card;
+  if (!c) { p.innerHTML = waiting("No saved model yet. The model is saved right after the final evaluation; runs from before Phase 6 have none."); return; }
+  const isBin = c.task_type === "binary";
+  const feats = c.features.map(f => `<span class="col-tag" title="${esc(f.semantic_type)}">${esc(f.name)}</span>`).join(" ");
+  const excl = c.excluded.length ? `<table class="t"><tr><th>Column</th><th>By</th><th>Why</th></tr>${c.excluded.map(e => `<tr><td class="mono">${esc(e.column)}</td><td>${esc(e.by)}</td><td>${esc(e.reason)}</td></tr>`).join("")}</table>` : '<div class="mini">None.</div>';
+  const cardBody = `<div class="k-lines" style="gap:5px">
+      <div>Predicts <b>${esc(c.target)}</b> (${esc(c.task_type)}) with <b>${esc(title(c.family))}</b></div>
+      <div>${esc(c.metric)}: CV <span class="num">${metricFmt(c.metric, c.cv_mean)} ± ${metricFmt(c.metric, c.cv_std)}</span> · held-out <span class="num">${metricFmt(c.metric, c.test_score)}</span></div>
+      ${isBin ? `<div>Decision: <b>${esc(c.positive_class)}</b> when P(${esc(c.positive_class)}) ≥ <span class="num">${fmt(c.threshold, 2)}</span> <span class="mini">(${esc(c.threshold_source)})</span></div>` : ""}
+      <div class="mini">Trained ${esc(localWhen(c.created_at))} on ${int(c.n_train)} rows · data sha256 ${esc((c.training_data_sha256 || "").slice(0, 12))}…</div></div>`;
+  const sc = S.scored && S.scored.key === key ? S.scored : null;
+  let out = "";
+  if (sc && sc.error) {
+    out = gcard("The file does not match the model", "Fix these columns and upload again. Extra columns are fine; they are ignored.",
+      `<ul class="problems">${(sc.error.problems.length ? sc.error.problems : [sc.error.message]).map(x => `<li>${esc(x)}</li>`).join("")}</ul>`, { cls: "span2 bad" });
+  } else if (sc) {
+    const d = sc.doc, rep = d.schema_report;
+    const reasons = row => row.reasons.map(x => `<span class="chip ${x.shap >= 0 ? "pos" : "neg"}" title="SHAP ${x.shap >= 0 ? "+" : ""}${x.shap.toFixed(3)} (pushes toward ${esc(d.explained_class || "a higher prediction")} when positive)">${esc(x.column ? `${x.column}=${x.value ?? "missing"}` : x.feature)} ${x.shap >= 0 ? "▲" : "▼"}</span>`).join(" ");
+    const inCols = c.features.slice(0, 4).map(f => f.name);
+    const rows = d.rows.map((row, i) => `<tr><td class="r mini">${row.row + 1}</td>
+        <td><b>${esc(isBin ? row.decision : (typeof row.prediction === "number" ? metricFmt("rmse", row.prediction) : row.prediction))}</b></td>
+        ${d.task_type === "regression" ? "" : `<td class="r num">${pct(row.probability, 1)}</td>`}
+        <td>${reasons(row) || DASH}</td>
+        ${inCols.map(n => `<td class="mono mini">${D((d.input_preview[i] || {})[n])}</td>`).join("")}</tr>`).join("");
+    const head = `<tr><th class="r">#</th><th>${isBin ? "Decision" : "Prediction"}</th>${d.task_type === "regression" ? "" : `<th class="r">${isBin ? `P(${esc(c.positive_class)})` : "Probability"}</th>`}<th>Top reasons (SHAP)</th>${inCols.map(n => `<th>${esc(n)}</th>`).join("")}</tr>`;
+    const notes = [...(rep.extra_ignored.length ? [`Ignored extra column(s): ${rep.extra_ignored.join(", ")}`] : []), ...rep.notes];
+    out = gcard(`Scored ${int(d.n_rows)} rows`, "Predictions from the saved model. Reasons are the features that moved each prediction most (SHAP), for up to 200 rows.",
+      `<div class="codebar"><span>${esc(d.summary)}</span><span class="spacer"></span><a class="btn small" href="${esc(d.download_url)}" download>⬇ Download scored CSV</a></div>
+       ${notes.length ? `<div class="mini" style="margin:6px 0">${notes.map(esc).join(" · ")}</div>` : ""}
+       <div class="tscroll"><table class="t">${head}${rows}</table></div>${d.n_rows > d.preview_rows ? `<div class="mini">Showing ${int(d.preview_rows)} of ${int(d.n_rows)} rows; the download has all of them.</div>` : ""}`,
+      { cls: "span2", plain: "What the model says about each new row" });
+  }
+  p.innerHTML = `<div class="grid2">
+      ${gcard("Saved model", "The pipeline the final evaluation refit on all training rows, saved with skops, plus its model card.", cardBody, { plain: "The model you can reuse" })}
+      ${gcard("Score a new file", "Upload rows with the same columns as the training data (the target column is optional). They are cleaned exactly like the training upload.",
+        `<div class="k-lines" style="gap:8px"><div><button class="btn primary small" id="scoreBtn">Upload CSV to score</button> <input type="file" id="scoreFile" accept=".csv,.tsv,.parquet,.xlsx,.xls" hidden> <span class="mini" id="scoreMsg"></span></div>
+         <div class="mini">Needs: ${feats}</div></div>`, { plain: "Use the model on new rows" })}
+      ${gcard("Columns the model does not use", "Excluded by the leakage policy, the Principal, a reviewer, or skipped by the feature pipeline.", excl, { cls: "span2" })}
+      ${out}
+    </div>`;
+  $("#scoreBtn").onclick = () => $("#scoreFile").click();
+  $("#scoreFile").onchange = e => scoreUpload(e.target.files[0]);
+}
+async function scoreUpload(file) {
+  if (!file) return;
+  const key = S.runKey;
+  $("#scoreMsg").textContent = `Scoring ${file.name}…`;
+  const fd = new FormData(); fd.set("file", file);
+  try {
+    const r = await fetch(`/api/runs/${key}/predict`, { method: "POST", body: fd });
+    const body = await r.json();
+    S.scored = r.ok ? { key, doc: body } : { key, error: (body.detail && body.detail.problems) ? body.detail : { message: String(body.detail || r.statusText), problems: [] } };
+  } catch (e) { S.scored = { key, error: { message: e.message, problems: [] } }; }
+  if (key === S.runKey) renderPanel();
 }
 
 function renderDiag(r, p) {

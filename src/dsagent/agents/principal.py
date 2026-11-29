@@ -51,6 +51,7 @@ PRINCIPAL_TOOLS: tuple[str, ...] = (
     "final_holdout_evaluation",
     "render_report",
     "export_pipeline_code",
+    "save_final_model",
 )
 
 # A prediction run always ends the same way: tuning evidence, an explanation, the Critic, ONE final evaluation
@@ -373,6 +374,11 @@ def run_export(state: RunState, ctx: ToolContext):
         excluded_columns=state.excluded_columns(),
         data_file=state.dataset.filename,
     )
+
+
+def run_save_model(state: RunState, ctx: ToolContext, final_eval_output_id: str):
+    """Save the pipeline the final evaluation just refit (skops) and its model card. Deterministic; no LLM."""
+    return call_tool(ctx, PRINCIPAL_SPEC, "save_final_model", final_eval_output_id=final_eval_output_id)
 
 
 def run_final_evaluation(state: RunState, ctx: ToolContext):

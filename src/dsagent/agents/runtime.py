@@ -44,6 +44,7 @@ import dsagent.tools.modeling  # noqa: F401
 import dsagent.tools.profiling  # noqa: F401
 import dsagent.tools.quality  # noqa: F401
 import dsagent.tools.reporting  # noqa: F401
+import dsagent.tools.scoring  # noqa: F401
 import dsagent.tools.tuning  # noqa: F401
 from dsagent.agents.tracing import Tracer
 from dsagent.core.context import ToolContext

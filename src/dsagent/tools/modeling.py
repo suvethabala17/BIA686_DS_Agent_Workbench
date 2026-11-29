@@ -770,6 +770,8 @@ def final_holdout_evaluation(ctx: ToolContext, inp: FinalEvalInput) -> FinalEval
     else:
         yte = test_df[prep.target].cast(pl.Float64).to_numpy().astype(float)
 
+    # the fitted pipeline stays in memory for save_final_model (same process); it was fit on train only
+    ctx.cache[f"final_model:{ctx.current_output_id}"] = model
     final = model.named_steps["model"]
     Xt = model.named_steps["features"].transform(Xte)
     label, pv = predict_parts(final, Xt, prep.task_type, res.family)
