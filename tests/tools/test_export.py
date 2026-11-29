@@ -125,3 +125,33 @@ def test_dummy_is_refused_and_a_bad_spec_is_reported(train_ctx):
             train_ctx,
             E.ExportPipelineInput(family="linear", spec=F.FeatureSpec(steps=[F.LogOp(columns=["nope"])])),
         )
+
+
+def test_messy_text_columns_are_cleaned_the_same_way_in_the_script(tmp_path):
+    """Phase 6 (telco_churn / messy_adult): Yes/No flags, currency text, blanks and mixed date formats. The
+    exported script used pd.to_numeric(errors="coerce") and silently turned those columns into all-NaN."""
+    import numpy as np
+    import polars as pl
+
+    rng = np.random.default_rng(3)
+    n = 300
+    y = rng.integers(0, 2, n)
+    amount = rng.gamma(2.0, 400.0, n) + 900 * y
+    df = pl.DataFrame(
+        {
+            "amount": [f"${v:,.2f}" if i % 17 else " " for i, v in enumerate(amount)],
+            "member": np.where(rng.random(n) < 0.25 + 0.5 * y, "Yes", "No").tolist(),
+            "signup": [("2023-03-%02d", "03/%02d/2023", "%02d Mar 2023")[i % 3] % (1 + i % 28) for i in range(n)],
+            "churn": np.where(y == 1, "Yes", "No").tolist(),
+        }
+    )
+    data = tmp_path / "messy.csv"
+    df.write_csv(data)
+    state = create_run(data, goal="g", target="churn", runs_root=tmp_path / "runs", run_id="messy")
+    assert {c.column for c in state.dataset.coercions} == {"amount", "signup"}
+    ctx = ToolContext.from_run(state, tmp_path / "runs", agent="test")
+    spec = type("S", (), {"file": "messy.csv"})
+    cv, out = export_for(ctx, spec, "linear", {})
+    assert "'amount': ('numeric', [])" in out.pipeline_py
+    stdout = run_script(tmp_path / "runs" / "messy" / "export" / "pipeline.py", data)
+    assert parse(stdout, "CV") == pytest.approx(cv.mean, abs=5e-3)

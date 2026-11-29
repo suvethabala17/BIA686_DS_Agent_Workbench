@@ -424,6 +424,38 @@ def type_inconsistencies(ctx: ToolContext, inp: TypeInconsistenciesInput) -> Typ
     """
     rows: list[TypeRow] = []
     issues: list[Issue] = []
+    # Columns the upload already repaired (numbers stored as text): the frame here is clean, but the user
+    # should still hear that the file mixed numbers with text tokens (counts are for the uploaded file).
+    ds = ctx.state.dataset if ctx.state is not None else None
+    for c in ds.coercions if ds is not None else []:
+        n_tok = ds.na_tokens_replaced.get(c.column, 0)
+        if c.kind != "numeric" or c.column == ctx.target or (c.n_unparsed + n_tok) == 0:
+            continue
+        n_bad = c.n_unparsed + n_tok
+        share = n_bad / max(c.n_converted + n_bad, 1)
+        tokens = c.unparsed_examples or ["blank / N/A"]
+        rows.append(
+            TypeRow(
+                column=c.column,
+                kind="mixed_numeric_text",
+                n_numeric_like=c.n_converted,
+                n_non_numeric=n_bad,
+                odd_tokens=tokens,
+            )  # fmt: skip
+        )
+        issues.append(
+            Issue(
+                kind="mixed_type",
+                columns=[c.column],
+                severity="low",
+                message=(
+                    f"'{c.column}' held numbers stored as text mixed with {n_bad} non-numeric cell(s) "
+                    f"({share:.1%}, e.g. {', '.join(tokens[:3])}); it was converted to numbers at upload and "
+                    "those cells are treated as missing."
+                ),
+                metrics={"minority_pct": round(share, 5), "numeric_like_share": round(1 - share, 5)},
+            )
+        )
     for meta in ctx.columns:
         s = ctx.df[meta.name]
         if meta.name == ctx.target or s.dtype != pl.String:

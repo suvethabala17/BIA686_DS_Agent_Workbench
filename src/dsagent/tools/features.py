@@ -146,6 +146,29 @@ class FeatureSpecError(ValueError):
 
 
 # ---- pandas boundary ----------------------------------------------------------------------------------
+TRUE_TOKENS = frozenset({"true", "yes", "y", "t", "1", "1.0"})
+FALSE_TOKENS = frozenset({"false", "no", "n", "f", "0", "0.0"})
+
+
+def bool_strings_to_float(s: pl.Series) -> np.ndarray:
+    """``Yes``/``No``, ``true``/``false``, ``Y``/``N``, ``1``/``0`` text -> 1.0 / 0.0; anything else -> NaN.
+    (Real data: Telco churn stores every flag as Yes/No text; a plain float cast crashed.)"""
+    low = s.cast(pl.String).str.strip_chars().str.to_lowercase()
+    out = (
+        pl.DataFrame({"v": low})
+        .select(
+            pl.when(pl.col("v").is_in(list(TRUE_TOKENS)))
+            .then(1.0)
+            .when(pl.col("v").is_in(list(FALSE_TOKENS)))
+            .then(0.0)
+            .otherwise(None)
+            .cast(pl.Float64)
+        )
+        .to_series()
+    )
+    return out.to_numpy().astype(float)
+
+
 def to_model_frame(df: pl.DataFrame, names: list[str], types: dict[str, str]) -> pd.DataFrame:
     """Polars -> pandas at the sklearn boundary: numeric/bool -> float64 (NaN), datetime -> datetime64,
     everything else -> object strings with NaN for missing."""
@@ -155,6 +178,8 @@ def to_model_frame(df: pl.DataFrame, names: list[str], types: dict[str, str]) ->
         t = types.get(n, "unknown")
         if t == "datetime" or s.dtype in (pl.Date, pl.Datetime):
             data[n] = s.cast(pl.Datetime("us")).to_numpy()
+        elif t == "boolean" and s.dtype in (pl.String, pl.Categorical):
+            data[n] = bool_strings_to_float(s)
         elif t in ("numeric", "boolean") or s.dtype.is_numeric() or s.dtype == pl.Boolean:
             data[n] = s.cast(pl.Float64).to_numpy().astype(float)
         else:
@@ -302,9 +327,9 @@ def _resolve(
         elif isinstance(step, InteractionOp):
             name = step.name or "_x_".join(step.columns)
             ok = all([known(c, "interaction") for c in step.columns])
-            for c in step.columns:
-                if c in meta and sem(c) != "numeric":
-                    errors.append(f"interaction: '{c}' is {sem(c)}, not numeric.")
+            for c in step.columns:  # yes/no flags reach the model as 0/1, so their products are fine
+                if c in meta and sem(c) not in ("numeric", "boolean"):
+                    errors.append(f"interaction: '{c}' is {sem(c)}, not numeric or boolean.")
                     ok = False
             if taken(name):
                 errors.append(f"interaction: the new column name '{name}' already exists.")

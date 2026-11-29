@@ -1,0 +1,39 @@
+{
+ "dataset": "bank_marketing",
+ "profile": "claude_dev",
+ "target": "y",
+ "task_type": "binary",
+ "status": "completed",
+ "run_id": "20261129-184726-770c77",
+ "seconds": 320.3,
+ "cost_usd": 0.0165,
+ "requests": 18,
+ "tokens": 88070,
+ "fallbacks": 0,
+ "stop_reason": "all runnable steps are done",
+ "signed_off": true,
+ "reopens": [],
+ "rows": 45211,
+ "cols": 17,
+ "coercions": [],
+ "excluded": [
+  "duration"
+ ],
+ "policy_excluded": [],
+ "warnings": [],
+ "failed_tools": [
+  "evaluate_feature_set_cv: FeatureSpecError: interaction: 'housing' is boolean, not numeric.; interaction: 'loan' is boolean, not numeric."
+ ],
+ "failed_steps": [],
+ "report": true,
+ "model_saved": false,
+ "metric": "roc_auc",
+ "family": "xgboost",
+ "cv_mean": 0.7995158747210639,
+ "cv_std": 0.007412324812903231,
+ "test_score": 0.8081777860899394,
+ "higher_is_better": true,
+ "naive_cv": 0.9366839006136274,
+ "naive_test": 0.9343539339475126,
+ "naive_seconds": 3.17
+}

@@ -1,4 +1,10 @@
-"""Dataset loading: CSV / TSV / Parquet / Excel via polars, sha256, schema inference, limits.
+"""Dataset loading: CSV / TSV / Parquet / Excel via polars, sha256, cleaning, schema inference, limits.
+
+Cleaning (Phase 6, found on real data): every text cell is whitespace-stripped and NA-like tokens (blank,
+" ", "N/A", "?", "-", ...) become missing; text columns that are really numbers (``$1,234.50``, ``(1,200)``,
+``12.5%``, `` 42 ``) become Float64 and text dates in mixed formats become Datetime. Each conversion is
+recorded
+as a ``ColumnCoercion`` in ``DatasetMeta`` and replayed by ``clean_new_data`` when new rows are scored.
 
 Inference rules for ``semantic_type`` (documented here so they are reviewable in one place):
 
@@ -23,7 +29,14 @@ import numpy as np
 import polars as pl
 
 from dsagent.core.config import RunLimits, load_limits
-from dsagent.core.state import ColumnMeta, DatasetMeta, RunWarning, SemanticType, TaskType
+from dsagent.core.state import (
+    ColumnCoercion,
+    ColumnMeta,
+    DatasetMeta,
+    RunWarning,
+    SemanticType,
+    TaskType,
+)
 
 logger = logging.getLogger("dsagent.core.loading")
 
@@ -88,9 +101,187 @@ def numeric_like_fraction(s: pl.Series) -> float:
     return float(parsed.is_not_null().sum()) / nn.len()
 
 
+# ---- cleaning text columns (Phase 6: real-data hardening) ------------------------------------------
+# Cells that mean "no value" in exported spreadsheets. Compared after stripping whitespace, case-insensitive.
+# ("none" is deliberately NOT here: it is a real category in many datasets, e.g. "no add-on".)
+NA_TOKENS: frozenset[str] = frozenset(
+    {"", "na", "n/a", "#n/a", "nan", "null", "nil", "?", "-", "--", "missing", "(blank)"}
+)
+NUMERIC_STRING_SHARE = (
+    0.95  # share of non-missing text values that must parse before a column becomes numeric
+)
+DATETIME_STRING_SHARE = 0.90
+_THOUSANDS = r"^[-+]?\d{1,3}(,\d{3})+(\.\d+)?$"
+_LEADING_ZERO = r"^0\d"
+# strptime formats tried for text dates (besides ISO); the day/month order of slash dates is chosen per column
+_DATE_FORMATS_DM = ["%d/%m/%Y", "%d/%m/%y"]
+_DATE_FORMATS_MD = ["%m/%d/%Y", "%m/%d/%y"]
+_DATE_FORMATS_OTHER = [
+    "%Y/%m/%d", "%d %b %Y", "%d-%b-%Y", "%b %d, %Y", "%d %B %Y", "%B %d, %Y", "%d.%m.%Y",
+    "%Y%m%d", "%m/%d/%Y %H:%M", "%Y-%m-%d %H:%M:%S",
+]  # fmt: skip
+
+
+def normalize_na_tokens(df: pl.DataFrame) -> tuple[pl.DataFrame, dict[str, int]]:
+    """Strip surrounding whitespace from every text cell and turn NA-like tokens (blank, " ", "N/A", "?", ...)
+    into real missing values. Returns the frame and ``{column: cells nulled}`` (only columns with any)."""
+    counts: dict[str, int] = {}
+    updates = []
+    for name in df.columns:
+        if df[name].dtype != pl.String:
+            continue
+        s = df[name].str.strip_chars()
+        # quoted blanks such as ' ' or "" count too (OpenML's telco churn stores TotalCharges blanks as ' ')
+        bare = s.str.strip_chars("'\"").str.strip_chars().str.to_lowercase()
+        is_na = bare.is_in(list(NA_TOKENS)) & s.is_not_null()
+        n = int(is_na.sum())
+        if n:
+            counts[name] = n
+        updates.append(pl.when(is_na).then(None).otherwise(s).alias(name))
+    return (df.with_columns(updates) if updates else df), counts
+
+
+def parse_number_strings(s: pl.Series) -> pl.Series:
+    """Text -> Float64 for numbers as spreadsheets write them: ``$1,234.50``, ``(1,200)`` (negative),
+    ``12.5%`` (-> 0.125), `` 42 ``. Values that do not parse become null. Deterministic; also used when
+    scoring new data."""
+    name = s.name
+    x = pl.col(name).cast(pl.String).str.strip_chars()
+    neg = x.str.contains(r"^\(.*\)$") | x.str.contains(r"^-\s*[$€£¥]")
+    body = x.str.replace_all(r"[()\s$€£¥]", "")
+    pct = body.str.ends_with("%")
+    body = body.str.strip_suffix("%")
+    body = pl.when(body.str.contains(_THOUSANDS)).then(body.str.replace_all(",", "")).otherwise(body)
+    v = body.cast(pl.Float64, strict=False)
+    v = pl.when(neg & (v > 0)).then(-v).otherwise(v)
+    v = pl.when(pct).then(v / 100.0).otherwise(v)
+    return pl.DataFrame({name: s}).select(v.alias(name)).to_series()
+
+
+def _parse_dates_with(s: pl.Series, formats: list[str]) -> pl.Series:
+    """Coalesce ``str.to_datetime`` over ``formats`` in order (``"iso"`` = polars' own ISO parsing)."""
+    x = s.cast(pl.String).str.strip_chars()
+    out = pl.Series(s.name, [None] * len(s), dtype=pl.Datetime("us"))
+    for f in formats:
+        if f == "iso":
+            got = x.str.to_datetime(strict=False, time_unit="us") if x.str.contains(_ISO_DATE).any() else None
+        else:
+            got = x.str.to_datetime(format=f, strict=False, time_unit="us")
+        if got is not None:
+            out = out.fill_null(got.cast(pl.Datetime("us")))
+    return out
+
+
+def _date_formats_for(nn: pl.Series) -> list[str] | None:
+    """The format list that parses at least ``DATETIME_STRING_SHARE`` of ``nn`` (non-null text), or None."""
+    if float(nn.str.contains(r"\d").mean() or 0.0) < 0.9 or float(nn.str.len_chars().mean() or 0) < 6:
+        return None
+    best: tuple[float, list[str]] | None = None
+    for slash in (_DATE_FORMATS_MD, _DATE_FORMATS_DM):  # month-first wins ties (US exports)
+        fmts = ["iso", *slash, *_DATE_FORMATS_OTHER]
+        share = float(_parse_dates_with(nn, fmts).is_not_null().mean() or 0.0)
+        if best is None or share > best[0]:
+            best = (share, fmts)
+    if best is None or best[0] < DATETIME_STRING_SHARE:
+        return None
+    return best[1]
+
+
+def detect_coercions(df: pl.DataFrame) -> list[ColumnCoercion]:
+    """Find text columns that are really numbers or dates. Text that only LOOKS numeric is left alone when it
+    is probably a code (leading zeros such as ZIP codes, or an id-style name with all-unique values)."""
+    out: list[ColumnCoercion] = []
+    for name in df.columns:
+        s = df[name]
+        if s.dtype != pl.String:
+            continue
+        nn = s.drop_nulls()
+        if nn.len() == 0:
+            continue
+        unique_ratio = nn.n_unique() / nn.len()
+        nums = parse_number_strings(nn)
+        n_ok = int(nums.is_not_null().sum())
+        looks_coded = float(nn.str.contains(_LEADING_ZERO).mean() or 0.0) >= 0.05 or (
+            name_is_idish(name) and unique_ratio >= ID_UNIQUE_RATIO
+        )
+        examples = [str(v) for v in nn.unique(maintain_order=True).head(3).to_list()]
+        if n_ok / nn.len() >= NUMERIC_STRING_SHARE and not looks_coded:
+            bad = nn.filter(nums.is_null()).unique(maintain_order=True).head(3).to_list()
+            out.append(
+                ColumnCoercion(
+                    column=name,
+                    kind="numeric",
+                    n_converted=n_ok,
+                    n_unparsed=nn.len() - n_ok,
+                    examples=examples,
+                    unparsed_examples=[str(v)[:20] for v in bad],
+                )
+            )
+            continue
+        if n_ok / nn.len() >= 0.5:  # mostly numbers: never a date
+            continue
+        fmts = _date_formats_for(nn)
+        if fmts:
+            n_dt = int(_parse_dates_with(nn, fmts).is_not_null().sum())
+            out.append(
+                ColumnCoercion(
+                    column=name,
+                    kind="datetime",
+                    formats=fmts,
+                    n_converted=n_dt,
+                    n_unparsed=nn.len() - n_dt,
+                    examples=examples,
+                )  # fmt: skip
+            )
+    return out
+
+
+def apply_coercions(df: pl.DataFrame, coercions: list[ColumnCoercion]) -> pl.DataFrame:
+    """Convert columns exactly as recorded at upload. Columns that are already numeric / datetime are cast;
+    absent columns are ignored (schema checks happen elsewhere)."""
+    updates = []
+    for c in coercions:
+        if c.column not in df.columns:
+            continue
+        s = df[c.column]
+        if c.kind == "numeric":
+            updates.append(
+                (s.cast(pl.Float64) if s.dtype.is_numeric() else parse_number_strings(s)).alias(c.column)
+            )
+        elif s.dtype == pl.String:
+            updates.append(_parse_dates_with(s, c.formats).alias(c.column))
+    return df.with_columns(updates) if updates else df
+
+
+def clean_table(df: pl.DataFrame) -> tuple[pl.DataFrame, list[ColumnCoercion], dict[str, int]]:
+    """NA tokens -> missing, then numbers-as-text and text dates -> real types. Returns
+    ``(frame, coercions, na_counts)``; ``coercions`` replays the same conversion on new data."""
+    df, na_counts = normalize_na_tokens(df)
+    coercions = detect_coercions(df)
+    return apply_coercions(df, coercions), coercions, na_counts
+
+
+def clean_new_data(df: pl.DataFrame, coercions: list[ColumnCoercion]) -> pl.DataFrame:
+    """The upload-time cleaning replayed on new rows (scoring): same NA tokens, same recorded conversions."""
+    df, _ = normalize_na_tokens(df)
+    df = apply_coercions(df, coercions)
+    return _parse_iso_date_strings(df)
+
+
 # ---- reading -------------------------------------------------------------------------------------
 def read_table(path: str | Path) -> pl.DataFrame:
-    """Read CSV/TSV/Parquet/Excel into a polars DataFrame (no sampling, no limits)."""
+    """Read and clean CSV/TSV/Parquet/Excel into a polars DataFrame (no sampling, no limits)."""
+    return read_table_with_coercions(path)[0]
+
+
+def read_table_with_coercions(path: str | Path) -> tuple[pl.DataFrame, list[ColumnCoercion], dict[str, int]]:
+    """``read_raw`` + ``clean_table``: the frame plus what was repaired (for DatasetMeta and warnings)."""
+    df, coercions, na_counts = clean_table(read_raw(path))
+    return _parse_iso_date_strings(df), coercions, na_counts
+
+
+def read_raw(path: str | Path) -> pl.DataFrame:
+    """Read CSV/TSV/Parquet/Excel as-is (no cleaning, no sampling, no limits)."""
     p = Path(path)
     suf = p.suffix.lower()
     if suf in CSV_SUFFIXES:
@@ -107,7 +298,7 @@ def read_table(path: str | Path) -> pl.DataFrame:
         df = pl.read_excel(p)
     else:
         raise LoadError(f"Unsupported file type {suf!r}. Supported: {sorted(SUPPORTED_SUFFIXES)}")
-    return _parse_iso_date_strings(df)
+    return df
 
 
 def _parse_iso_date_strings(df: pl.DataFrame) -> pl.DataFrame:
@@ -277,7 +468,7 @@ def load_dataset(
         raise LoadError(f"File is {size_mb:.0f} MB; limit is {limits.data.max_upload_mb} MB")
 
     digest = sha256_file(p)
-    df = read_table(p)
+    df, coercions, na_counts = read_table_with_coercions(p)
     if df.width == 0 or df.height == 0:
         raise LoadError("The file contains no data")
     if df.width > limits.data.max_columns:
@@ -289,6 +480,29 @@ def load_dataset(
             raise LoadError(f"{label} {col!r} is not a column of the dataset")
 
     warnings: list[RunWarning] = []
+    if na_counts:
+        cols = ", ".join(f"{c} ({n})" for c, n in sorted(na_counts.items(), key=lambda kv: -kv[1])[:8])
+        warnings.append(
+            RunWarning(
+                code="NA_TOKENS_AS_MISSING",
+                message=f"Blank / 'N/A' / '?'-style cells were treated as missing in: {cols}.",
+                source="core.loading",
+            )
+        )
+    for c in coercions:
+        what = "numbers stored as text" if c.kind == "numeric" else "dates stored as text"
+        warnings.append(
+            RunWarning(
+                code="COERCED_TEXT_COLUMN",
+                message=(
+                    f"Column '{c.column}' held {what} (e.g. {', '.join(repr(e) for e in c.examples)}); "
+                    "converted "
+                    f"{c.n_converted} values"
+                    + (f", {c.n_unparsed} unreadable -> missing." if c.n_unparsed else ".")
+                ),
+                source="core.loading",
+            )
+        )
     n_original = df.height
     detected = task_type
     if target is not None and detected is None:
@@ -321,5 +535,7 @@ def load_dataset(
         target=target,
         task_type=detected if target is not None else None,
         time_column=time_column,
+        coercions=coercions,
+        na_tokens_replaced=na_counts,
     )
     return LoadResult(df=df, dataset=meta, warnings=warnings)

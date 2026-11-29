@@ -56,6 +56,21 @@ class SplitInfo(_Model):
     final_eval_done: bool = False  # flipped exactly once, when the held-out test split is read
 
 
+class ColumnCoercion(_Model):
+    """How ``core.loading`` repaired one text column at upload (numbers stored as text, mixed date formats).
+    Recorded so new data scored later is converted exactly the same way (never re-guessed)."""
+
+    column: str
+    kind: Literal["numeric", "datetime"]
+    formats: list[str] = Field(
+        default_factory=list
+    )  # datetime: strptime formats tried in order ("iso" = ISO)
+    n_converted: int = 0  # non-missing values that parsed
+    n_unparsed: int = 0  # non-missing values that did not parse (became missing)
+    examples: list[str] = Field(default_factory=list)  # up to 3 raw values, for the warning shown to the user
+    unparsed_examples: list[str] = Field(default_factory=list)  # up to 3 values that did not parse
+
+
 class DatasetMeta(_Model):
     dataset_id: str
     filename: str
@@ -69,6 +84,8 @@ class DatasetMeta(_Model):
     task_type: TaskType | None = None
     time_column: str | None = None
     split: SplitInfo | None = None
+    coercions: list[ColumnCoercion] = Field(default_factory=list)  # text columns repaired at upload
+    na_tokens_replaced: dict[str, int] = Field(default_factory=dict)  # column -> blank/"N/A"/"?" cells nulled
 
 
 class GoalTarget(_Model):

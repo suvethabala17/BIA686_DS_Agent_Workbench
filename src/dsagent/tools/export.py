@@ -22,10 +22,11 @@ from typing import Any
 from pydantic import Field
 
 from dsagent.core.context import ToolContext
+from dsagent.core.loading import NA_TOKENS
 from dsagent.core.outputs import ToolInput, ToolOutput, tool
-from dsagent.core.state import ColumnMeta, TaskType
+from dsagent.core.state import ColumnCoercion, ColumnMeta, TaskType
 from dsagent.tools.common import encode_target
-from dsagent.tools.features import FeatureSpec, _resolve
+from dsagent.tools.features import FALSE_TOKENS, TRUE_TOKENS, FeatureSpec, _resolve
 from dsagent.tools.modeling import Family, ParamValue, _build_estimator, default_primary_metric
 
 logger = logging.getLogger("dsagent.tools.export")
@@ -90,6 +91,13 @@ RECORDED_CV_STD = @@REC_STD@@
 # anything else -> text). Columns that are not listed here (excluded or unused) are never read.
 INPUT_COLUMNS = @@INPUT_COLUMNS@@
 COLUMN_TYPES = @@COLUMN_TYPES@@
+
+# Cleaning the workbench applied at upload: text cells are stripped, these tokens mean "missing", and the
+# columns in COERCIONS held numbers / dates stored as text ("$1,234.50", "(1,200)", "12.5%", mixed date formats).
+NA_TOKENS = @@NA_TOKENS@@
+TRUE_TOKENS = @@TRUE_TOKENS@@
+FALSE_TOKENS = @@FALSE_TOKENS@@
+COERCIONS = @@COERCIONS@@  # column -> ("numeric", []) or ("datetime", [formats tried in order; "iso" = ISO 8601])
 EXCLUDED_COLUMNS = @@EXCLUDED_LIT@@  # dropped by the audit; shown here for the record
 
 # Feature steps (all fitted steps live inside the sklearn pipeline below)
@@ -182,13 +190,58 @@ def read_table(path: str) -> pd.DataFrame:
     return pd.read_csv(p, sep=sep, keep_default_na=False, na_values=[""])  # only empty cells are missing
 
 
+def parse_numbers(s: pd.Series) -> pd.Series:
+    """'$1,234.50' -> 1234.5, '(1,200)' -> -1200, '12.5%' -> 0.125; anything else -> NaN."""
+    t = s.astype("string").str.strip()
+    neg = (t.str.match(r"^\\(.*\\)$") | t.str.match(r"^-\\s*[$€£¥]")).fillna(False).astype(bool)
+    body = t.str.replace(r"[()\\s$€£¥]", "", regex=True)
+    pct = body.str.endswith("%").fillna(False).astype(bool)
+    body = body.str.replace(r"%$", "", regex=True)
+    thousands = body.str.match(r"^[-+]?\\d{1,3}(,\\d{3})+(\\.\\d+)?$").fillna(False).astype(bool)
+    body = body.where(~thousands, body.str.replace(",", "", regex=False))
+    v = pd.to_numeric(body, errors="coerce").astype(float)
+    v = v.where(~(neg & (v > 0)), -v)
+    return v.where(~pct, v / 100.0)
+
+
+def parse_dates(s: pd.Series, formats) -> pd.Series:
+    t = s.astype("string").str.strip()
+    out = pd.Series(pd.NaT, index=s.index, dtype="datetime64[us]")
+    for f in formats:
+        got = pd.to_datetime(t, errors="coerce", format="ISO8601" if f == "iso" else f)
+        out = out.fillna(got.astype("datetime64[us]"))
+    return out
+
+
+def is_text(s: pd.Series) -> bool:
+    """Text column: object dtype (pandas 2) or the string dtype (pandas 3 reads text as ``str``)."""
+    return s.dtype == object or pd.api.types.is_string_dtype(s.dtype)
+
+
+def clean_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Strip text cells, turn NA tokens into missing values, then apply the recorded conversions."""
+    df = df.copy()
+    for name in df.columns:
+        if is_text(df[name]):
+            t = df[name].astype("string").str.strip()
+            m = t.mask(t.str.lower().isin(NA_TOKENS))
+            df[name] = m.astype(object).where(m.notna(), np.nan)
+    for name, (kind, formats) in COERCIONS.items():
+        if name in df.columns:
+            df[name] = parse_numbers(df[name]) if kind == "numeric" else parse_dates(df[name], formats)
+    return df
+
+
 def to_model_frame(df: pd.DataFrame) -> pd.DataFrame:
-    """Type each input column the way the workbench did."""
+    """Type each input column the way the workbench did (``df`` already went through ``clean_frame``)."""
     data = {}
     for name in INPUT_COLUMNS:
         kind, s = COLUMN_TYPES[name], df[name]
         if kind == "datetime":
             data[name] = pd.to_datetime(s, errors="coerce")
+        elif kind == "boolean" and is_text(s):  # yes/no, true/false, y/n, 1/0 text
+            low = s.astype("string").str.strip().str.lower()
+            data[name] = np.where(low.isin(TRUE_TOKENS), 1.0, np.where(low.isin(FALSE_TOKENS), 0.0, np.nan))
         elif kind in ("numeric", "boolean"):
             data[name] = pd.to_numeric(s.astype(float) if s.dtype == bool else s, errors="coerce").astype(float)
         else:
@@ -284,7 +337,7 @@ def main() -> int:
     ap.add_argument("--holdout", action="store_true", help="also score the held-out split (once)")
     args = ap.parse_args()
 
-    df = read_table(args.data)
+    df = clean_frame(read_table(args.data))
     df = df[df[TARGET].notna()].reset_index(drop=True)
     train_pos, test_pos = split_rows(df)
     train_df, test_df = df.iloc[train_pos].reset_index(drop=True), df.iloc[test_pos].reset_index(drop=True)
@@ -381,6 +434,7 @@ def generate_pipeline_code(
     goal: str = "",
     data_file: str = "data.csv",
     split_strategy: str | None = None,
+    coercions: list[ColumnCoercion] | None = None,
 ) -> tuple[str, str]:
     """``(pipeline.py text, requirements.txt text)``. Pure: nothing is fitted, nothing is read from disk.
 
@@ -392,7 +446,7 @@ def generate_pipeline_code(
     est = _build_estimator(family, params, task_type, seed, n_jobs)
     model_import, model_call = _model_source(est)
     meta = {c.name: c.semantic_type for c in columns}
-    kinds = {n: ("datetime" if meta[n] == "datetime" else "numeric" if meta[n] in ("numeric", "boolean") else "text")
+    kinds = {n: (meta[n] if meta[n] in ("datetime", "numeric", "boolean") else "text")
              for n in res.input_columns}  # fmt: skip
     if time_column and time_column not in kinds:
         kinds[time_column] = "datetime"
@@ -461,6 +515,10 @@ def generate_pipeline_code(
         "ONEHOT_GROUPS": _lit(list(by_k.items()), 0),
         "TE_GROUPS": _lit(list(by_s.items()), 0),
         "MODEL_CALL": model_call,
+        "NA_TOKENS": _lit(sorted(NA_TOKENS), 0),
+        "TRUE_TOKENS": _lit(sorted(TRUE_TOKENS), 0),
+        "FALSE_TOKENS": _lit(sorted(FALSE_TOKENS), 0),
+        "COERCIONS": _lit({c.column: (c.kind, list(c.formats)) for c in (coercions or [])}, 0),
     }
     code = _TEMPLATE
     for key, val in subs.items():
@@ -476,7 +534,13 @@ def pipeline_from_state(state: Any) -> tuple[str, str] | None:
     run that finished before the export tool existed."""
     exp = next((e for e in state.experiments if e.selected), None)
     ds = state.dataset
-    if exp is None or state.feature_spec is None or exp.model_family == "dummy" or not ds.target or not ds.task_type:
+    if (
+        exp is None
+        or state.feature_spec is None
+        or exp.model_family == "dummy"
+        or not ds.target
+        or not ds.task_type
+    ):
         return None
     metric = exp.cv.get("metric")
     if metric is None:
@@ -502,6 +566,7 @@ def pipeline_from_state(state: Any) -> tuple[str, str] | None:
         goal=state.goal.text,
         data_file=ds.filename,
         split_strategy=ds.split.strategy if ds.split else None,
+        coercions=ds.coercions,
     )
 
 
@@ -570,6 +635,7 @@ def export_pipeline_code(ctx: ToolContext, inp: ExportPipelineInput) -> ExportPi
         goal=state.goal.text if state is not None else "",
         data_file=data_file,
         split_strategy=(state.dataset.split.strategy if state is not None and state.dataset.split else None),
+        coercions=(state.dataset.coercions if state is not None else None),
     )
     files: list[str] = []
     if ctx.paths is not None:

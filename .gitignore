@@ -32,7 +32,6 @@ data/benchmarks/*
 # eval runs are large and regenerable; keep only each eval's eval.json / scorecard.json / scorecard.md
 evals/results/*/runs/
 evals/results/*/scorecard.html
-evals/results/real/
 *.log
 .claude/settings.local.json
 mlruns/
