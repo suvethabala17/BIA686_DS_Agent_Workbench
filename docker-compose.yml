@@ -1,0 +1,20 @@
+# docker compose up --build   ->   http://localhost:8000/
+#
+# .env is mounted read-only at runtime (never copied into the image). Runs persist in ./runs on the host.
+# The dashboard has no login: keep the port bound to localhost unless you put it behind authentication.
+services:
+  workbench:
+    build: .
+    image: dsagent-workbench:latest
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./.env:/app/.env:ro
+      - ./runs:/app/runs
+      - ./data:/app/data
+    environment:
+      DSAGENT_RUNS_DIR: /app/runs
+    restart: unless-stopped
+    # matches the dev-laptop budget in config/limits.yaml (n_jobs=2, ~12 GB RAM)
+    cpus: 2
+    mem_limit: 6g

@@ -4,7 +4,8 @@ For each profile: report whether its API key env var is *set*; if so, send one t
 ``dsagent.llm`` (no cache, one retry) and report pass/fail and latency.
 Offline is skipped when Ollama isn't running; claude is skipped when ANTHROPIC_API_KEY is unset.
 
-Usage:  uv run python scripts/check_llm_keys.py
+Usage:  uv run python scripts/check_llm_keys.py              # one tiny request per profile
+        uv run python scripts/check_llm_keys.py --keys-only  # only whether each key is set (no requests)
 """
 
 from __future__ import annotations
@@ -75,9 +76,29 @@ def check_profile(cfg: LLMConfig, profile: str) -> tuple[str, str]:
     return "PASS", f"{dt:.2f}s, model={resp.model}, reply={reply!r}"
 
 
+def keys_only(cfg: LLMConfig) -> int:
+    """Which profiles have their key SET (no requests, no cost). Exit 1 when no cloud profile is usable."""
+    usable = []
+    for name in ("claude_dev", "claude", "dev", "backup"):
+        if name not in cfg.profiles:
+            continue
+        envs = _required_envs(cfg, name)
+        ok = all(os.environ.get(e) for e in envs)
+        usable += [name] if ok else []
+        print(f"  {name:<11}{', '.join(envs) or 'no key needed':<22}{'set' if ok else 'NOT SET'}")
+    if not usable:
+        print(
+            "  No API key is set. Put at least one key in .env (see .env.example); claude_dev is the default."
+        )
+        return 1
+    return 0
+
+
 def main() -> int:
     load_dotenv()  # values go into os.environ only; never echoed
     cfg = load_llm_config()
+    if "--keys-only" in sys.argv:
+        return keys_only(cfg)
     print(f"{'profile':<9}{'key set?':<22}{'status':<7}detail")
     print("-" * 78)
     failed = 0

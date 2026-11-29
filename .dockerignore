@@ -1,0 +1,17 @@
+# never send secrets, data, runs or local environments to the Docker build context
+.env
+.env.*
+!.env.example
+.venv/
+runs/
+data/
+evals/results/
+reference/
+.cache/
+.git/
+**/__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.log
+.claude/
+.vscode/

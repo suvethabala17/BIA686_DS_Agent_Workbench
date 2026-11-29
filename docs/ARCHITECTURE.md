@@ -1,7 +1,7 @@
 ﻿# Architecture — BIA686 DS Agent Workbench
 
-Status: Phases 0-4 built (tools, runtime, all six agents, final evaluation and report, eval harness and
-scorecard); API and UI are next.
+Status: Phases 0-6 built (tools, runtime, all six agents, final evaluation and report, eval harness and
+scorecard, API and web dashboard, real-data hardening, saved model and scoring, human review, start scripts, CI).
 Updated for the trimmed plan. Everything here follows the rules in `CLAUDE.md`. If the two
 disagree, `CLAUDE.md` wins.
 
@@ -438,6 +438,39 @@ labelled it "high", nothing excluded it, the Critic signed off CV 0.836 vs the h
   the event log starts as a one-line bar.
 - The Model Builder role has `max_tokens: 4096` in the Claude profiles: with the decision checks its tuning reply
   was cut off at 2048 tokens.
+
+### Phase 6: real data, a usable model, a human in the loop, one-command start
+
+- **Real-data hardening** (`core.loading`, details and results in `docs/REAL_DATA_RESULTS.md`). Every text cell is
+  stripped and NA-like tokens (blank, `" "`, `N/A`, `?`, `-`, ...) become missing; text columns that are really
+  numbers (`$1,234.50`, `(1,200)`, `12.5%`) become Float64 and text dates in mixed formats become Datetime. Each
+  conversion is recorded as a `ColumnCoercion` in `DatasetMeta.coercions` and replayed (never re-guessed) when new
+  data is scored and in the exported `pipeline.py`. Yes/No text flags reach the model as 0/1
+  (`tools.features.bool_strings_to_float`); interactions may use boolean columns. Benchmarks:
+  `evals.real_data` (OpenML: adult, credit-g, bank-marketing, california_housing, telco churn, and a deliberately
+  messy adult), run with `scripts/run_real_data.py`.
+- **The saved model** (`tools.scoring`). Right after the final evaluation the graph calls `save_final_model` (a
+  Principal tool, deterministic): the pipeline the final evaluation refit on all of train goes to
+  `runs/<id>/model/pipeline.skops`, with `model_card.json` (target, features with types, excluded columns and
+  why, metric, CV and held-out scores, the decision threshold and where it came from, training-data hashes, the
+  cleaning plan, library versions). skops loading refuses any type outside an allowlist (sklearn, numpy, scipy,
+  LightGBM, XGBoost, `dsagent.tools.features`). `score_new_data` replays the cleaning, validates the schema
+  (missing or wrong-type columns are errors; extra columns are listed and ignored), predicts every row and adds
+  SHAP reasons for up to 200 rows. API: `GET /api/runs/{id}/model`, `POST /api/runs/{id}/predict` (CSV upload;
+  422 with every problem listed), `GET /api/runs/{id}/predictions/{file}`. Dashboard: "Score New Data" tab.
+- **Human in the loop** (`core.review`, graph node `human_review`). With `review_decisions` (dashboard checkbox,
+  on by default there; off for evals, the CLI and the API default) the graph pauses after the Principal's review
+  with LangGraph `interrupt()`. The graph is compiled with a SQLite checkpointer in `runs/<id>/checkpoints.sqlite`
+  (serializer allowlisted to `RunState` only) and `status.json` says `awaiting_review`, so a server restart loses
+  nothing: `resume_agents` rebuilds the graph from the checkpoint, rebinds the runtime to the restored RunState,
+  carries the LLM accounting over, and continues with `Command(resume=answers)`. Per decision the reviewer
+  approves or overrides: overriding a POLICY exclusion records a `user` `override_keep` and needs a typed reason;
+  the report shows it as a red alert and the Critic's leakage checklist reports it. The reviewer's text is shown
+  verbatim and is exempt from the "numbers only as tool references" rule for LLM prose. API:
+  `GET/POST /api/runs/{id}/review`.
+- **Start and ship**: `scripts/start.ps1` / `scripts/start.sh` (uv sync, `.env` check without printing values,
+  start the API + dashboard, open the browser), `Dockerfile` + `docker-compose.yml` (no secrets in the image;
+  `.env` mounted read-only at runtime; optional), `.github/workflows/ci.yml` (ruff + fast tests, no keys).
 
 ## 5. LLM layer (`dsagent.llm`)
 
