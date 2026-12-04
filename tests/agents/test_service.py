@@ -146,7 +146,7 @@ def test_dataset_columns_uploads_and_profiles(svc, bench_dir, tmp_path):
     with pytest.raises(ServiceError, match="unsupported"):
         svc.save_upload("notes.docx", b"x")
     names = [p.name for p in svc.list_profiles()]
-    assert names == ["claude_dev", "claude", "backup", "dev"]
+    assert names == ["autopilot", "claude_dev", "claude", "backup", "dev"]
     assert all(p.hint for p in svc.list_profiles())
     assert "ANTHROPIC" not in json.dumps([p.model_dump() for p in svc.list_profiles()]).replace(
         "ANTHROPIC_API_KEY", ""

@@ -35,6 +35,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
 from dsagent.agents.auditor import run_audit_step
+from dsagent.agents.autopilot import AutopilotRuntime
 from dsagent.agents.common import call_tool, drop_findings_by
 from dsagent.agents.critic import CRITIC_SPEC, failed_critical, run_critique_step
 from dsagent.agents.explainer import run_explain_step
@@ -658,7 +659,23 @@ def make_llm(
         if profile not in cfg.profiles:
             raise ValueError(f"Unknown LLM profile {profile!r}. Known: {sorted(cfg.profiles)}")
         cfg.active_profile = profile
+    if cfg.profiles[cfg.active_profile].is_offline_recipe:
+        enable_cache, kw = False, {**kw, "completion_fn": _no_llm}
     return LLMAdapter(cfg, run_id=run_id, enable_cache=enable_cache, **kw)
+
+
+def _no_llm(**_: Any) -> Any:
+    raise RuntimeError("autopilot never calls an LLM")
+
+
+def is_autopilot(llm: LLMAdapter) -> bool:
+    cfg = llm.config
+    return cfg.profiles[cfg.active_profile].is_offline_recipe
+
+
+def _runtime(llm: LLMAdapter, state: RunState, tracer: Tracer) -> AgentRuntime:
+    cls = AutopilotRuntime if state.mode == "autopilot" else AgentRuntime
+    return cls(llm, state, tracer)
 
 
 def run_agents(
@@ -696,10 +713,10 @@ def run_agents(
     )
     state.review_decisions = review_decisions
     llm = llm or make_llm(profile, run_id=state.run_id, enable_cache=enable_cache)
+    if is_autopilot(llm):
+        state.mode = "autopilot"
     tracer = Tracer(RunPaths.for_run(state.run_id, runs_root).trace_jsonl)
-    deps = RunDeps(
-        llm=llm, tracer=tracer, runtime=AgentRuntime(llm, state, tracer), runs_root=runs_root, raw_df=df
-    )
+    deps = RunDeps(llm=llm, tracer=tracer, runtime=_runtime(llm, state, tracer), runs_root=runs_root, raw_df=df)
     if not review_decisions:  # the plain path: no checkpointer at all
         out = build_graph(deps, implemented).invoke({"run": state}, _graph_config(state))
         return _finish(out, llm, tracer, runs_root, t0)
@@ -735,7 +752,7 @@ def resume_agents(
         llm.usage = UsageSummary.model_validate({**saved.llm_usage, "calls": []})
     tracer = Tracer(paths.trace_jsonl)
     deps = RunDeps(
-        llm=llm, tracer=tracer, runtime=AgentRuntime(llm, saved, tracer), runs_root=runs_root, raw_df=None
+        llm=llm, tracer=tracer, runtime=_runtime(llm, saved, tracer), runs_root=runs_root, raw_df=None
     )
     with open_checkpointer(paths.dir) as saver:
         app = build_graph(deps, implemented, checkpointer=saver)

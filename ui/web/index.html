@@ -10,50 +10,35 @@
 <body>
 <div class="app">
   <header class="topbar">
-    <div class="brand">
-      <div class="logo"><svg viewBox="0 0 32 32" width="22" height="22"><path d="M7 22l6-7 4 4 8-10" stroke="#fff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
-      <div><div class="brand-name">DS Agent Workbench</div><div class="brand-tag">Open-source multi-agent workbench</div></div>
-    </div>
-    <div class="pill" id="datasetPill" title="Dataset"><span class="pill-empty">No dataset selected</span></div>
+    <button class="brand" id="homeBtn" title="Start page">
+      <span class="logo"><svg viewBox="0 0 32 32" width="22" height="22"><path d="M7 22l6-7 4 4 8-10" stroke="#fff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+      <span><span class="brand-name">DS Agent Workbench</span><span class="brand-tag">Open-source data science workbench</span></span>
+    </button>
+    <div class="pill hidden" id="datasetPill" title="Dataset"></div>
     <div class="spacer"></div>
     <label class="toggle" title="Explain every number in everyday language">
       <input type="checkbox" id="plainToggle"><span class="track"><span class="knob"></span></span><span class="toggle-label">Plain English</span>
     </label>
-    <div class="past"><button class="btn ghost past-btn" id="pastBtn" title="Open a past run (times are in your local time zone)">Past runs</button><div class="past-menu hidden" id="pastMenu"></div></div>
-    <button class="btn ghost" id="uploadBtn">Upload CSV</button>
-    <input type="file" id="fileInput" accept=".csv,.tsv,.parquet,.xlsx,.xls" hidden>
-    <button class="btn primary" id="runBtn">&#9654; Run Agents</button>
+    <button class="btn ghost small" id="evalBtn" title="How well the workbench does on datasets with known problems">Evaluation</button>
+    <div class="past"><button class="btn ghost small past-btn" id="pastBtn" title="Open a past run (times are in your local time zone)">Past runs <span class="caret">▾</span></button><div class="past-menu hidden" id="pastMenu"></div></div>
+    <button class="btn small accent hidden" id="newBtn">+ New analysis</button>
   </header>
-
-  <section class="goalbar">
-    <div class="goal-field">
-      <label for="goalInput">Research goal</label>
-      <input id="goalInput" type="text" placeholder="e.g. predict which customers will churn and tell me what drives it" autocomplete="off">
-    </div>
-    <div class="goal-field narrow">
-      <label for="targetSelect">Target column</label>
-      <select id="targetSelect" class="select wide"><option value="">Auto-detect</option></select>
-    </div>
-    <div class="goal-field narrow">
-      <label for="profileSelect">Model profile</label>
-      <select id="profileSelect" class="select wide"></select>
-    </div>
-    <label class="chk" title="Pause after the Principal's review so you can approve or override each decision before any model is trained"><input type="checkbox" id="reviewChk" checked> Review decisions</label>
-    <button class="btn accent" id="sendBtn">Send to Principal</button>
-    <div class="goal-hint" id="profileHint"></div>
-    <div class="progress" id="progress"><div class="bar"></div></div>
-  </section>
+  <input type="file" id="fileInput" accept=".csv,.tsv,.parquet,.xlsx,.xls" hidden>
+  <div class="progress" id="progress"><div class="bar"></div></div>
 
   <div class="layout">
-    <aside class="team" id="team"></aside>
+    <aside class="team hidden" id="team"></aside>
     <main class="main">
       <div id="notice"></div>
-      <div id="empty" class="empty hidden"></div>
+      <div id="welcome" class="welcome hidden"></div>
+      <div id="setup" class="setup hidden"></div>
       <div id="dash" class="hidden">
         <div class="runhead" id="runhead"></div>
+        <div id="friendly"></div>
         <div class="kpis" id="kpis"></div>
         <div id="goalcheck"></div>
         <div id="review"></div>
+        <div id="simple"></div>
         <div class="tabs" id="tabs">
           <button data-tab="diag" class="tab active"><span class="l">Agent Diagnostics &amp; Explainability</span><span class="s">Diagnostics</span></button>
           <button data-tab="audit" class="tab"><span class="l">Data &amp; Leakage Audit</span><span class="s">Data &amp; Leakage</span></button>
@@ -61,7 +46,6 @@
           <button data-tab="code" class="tab"><span class="l">Generated Pipeline Code</span><span class="s">Pipeline Code</span></button>
           <button data-tab="report" class="tab"><span class="l">Executive Report</span><span class="s">Report</span></button>
           <button data-tab="score" class="tab"><span class="l">Score New Data</span><span class="s">Score</span></button>
-          <button data-tab="eval" class="tab">Evaluation</button>
           <div class="spacer"></div>
           <a class="btn ghost small" id="bundleBtn" href="#" download title="pipeline.py, requirements.txt, report and state">&#11015; <span class="l">Export bundle (.zip)</span><span class="s">Export .zip</span></a>
         </div>
@@ -70,7 +54,7 @@
     </main>
   </div>
 
-  <section class="log collapsed" id="logWrap">
+  <section class="log collapsed hidden" id="logWrap">
     <div class="log-head" id="logHead" role="button" tabindex="0" aria-expanded="false" aria-controls="logBody" title="Show or hide the full event log">
       <div class="log-title">Agent event log <span class="count" id="logCount"></span></div>
       <div id="logFilter"></div>
@@ -88,6 +72,7 @@
 <script src="vendor/plotly.min.js"></script>
 <script src="vendor/marked.min.js"></script>
 <script src="vendor/highlight.min.js"></script>
+<script src="flow.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

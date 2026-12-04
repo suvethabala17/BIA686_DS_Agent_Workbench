@@ -45,10 +45,11 @@ logger = logging.getLogger("dsagent.evals.agent_eval")
 
 DEFAULT_RESULTS_DIR = Path("evals") / "results"
 DEFAULT_MAX_USD = 3.00
-KNOWN_PROFILES = ("claude_dev", "claude", "backup", "dev", "offline")
+KNOWN_PROFILES = ("autopilot", "claude_dev", "claude", "backup", "dev", "offline")
 # USD per run when nothing has been measured yet. claude_dev measured ~$0.02 on leaky_churn (Haiku for everyone);
 # claude puts Principal and Critic on Sonnet (several times Haiku's price). Free tiers cost nothing.
 DEFAULT_COST_PER_RUN: dict[str, float] = {
+    "autopilot": 0.0,
     "claude_dev": 0.03,
     "claude": 0.12,
     "backup": 0.0,
@@ -56,6 +57,7 @@ DEFAULT_COST_PER_RUN: dict[str, float] = {
     "offline": 0.0,
 }
 DEFAULT_SECONDS_PER_RUN: dict[str, float] = {
+    "autopilot": 90.0,
     "claude_dev": 180.0,
     "claude": 240.0,
     "backup": 420.0,

@@ -304,6 +304,10 @@ def create_app(
     def evals() -> Response:
         return _ok([e.model_dump() for e in service.list_evals()])
 
+    @app.get("/api/evals/autopilot-vs-agents")
+    def evals_autopilot() -> Response:
+        return _ok(views.autopilot_comparison())
+
     @app.get("/api/evals/compare")
     def evals_compare(a: str, b: str, profile: str | None = None) -> Response:
         return _ok(views.eval_compare(a, b, profile))

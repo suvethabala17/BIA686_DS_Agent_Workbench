@@ -356,3 +356,19 @@ LEARNING_BASE = (
     "Shows whether more data would help. If the validation line is still climbing, more rows should improve the "
     "model; if the two lines are far apart, the model is memorizing the training data."
 )
+
+
+def exclusion_reason(by: str, tool: str | None, rationale: str, target: str | None) -> str:
+    """Why a column was left out, in everyday words. A code-policy exclusion is described by the tool that
+    found it; an agent's or a reviewer's own words are quoted."""
+    goal = target or "the answer"
+    if by == "policy":
+        if tool == "single_feature_leakage_screen":
+            return f"On its own it predicts {goal} almost perfectly, so it very likely contains the answer."
+        if tool == "temporal_leakage_check":
+            return "It is a date that is only known after the outcome has happened."
+        if tool == "id_like_columns":
+            return "It is an ID (different on almost every row), so there is nothing to learn from it."
+        if tool == "constant_and_near_constant":
+            return "It has the same value on every row."
+    return rationale or "Left out during the review of the data."

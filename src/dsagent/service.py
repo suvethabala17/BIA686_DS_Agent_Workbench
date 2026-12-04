@@ -55,13 +55,14 @@ UPLOADS_DIR = "_uploads"
 
 # One-line cost / speed hints for the profile picker (the models themselves come from config/llm.yaml).
 PROFILE_HINTS: dict[str, str] = {
+    "autopilot": "Free, fixed recipe: the same deterministic steps every time. No AI, no API key.",
     "claude_dev": "Claude Haiku for every agent. About 2 cents and 2-3 minutes per run. Recommended.",
     "claude": "Principal and Critic on Sonnet, specialists on Haiku. Best quality, ~4x the cost (7 cents).",
     "backup": "Gemini free tier. Free, but rate-limited and slower (3-5 minutes); may fail on long runs.",
     "dev": "Groq free tier. Free, but tight token limits (8k tokens/min); often rate-limited.",
     "offline": "Local Ollama model. No key or cost, but very slow on this CPU and weaker at tool use.",
 }
-UI_PROFILES = ("claude_dev", "claude", "backup", "dev")
+UI_PROFILES = ("autopilot", "claude_dev", "claude", "backup", "dev")
 
 # The agent timeline, in order: (stage id, label, graph nodes, plan step kinds that belong to it)
 STAGES: list[tuple[str, str, tuple[str, ...], tuple[str, ...]]] = [
@@ -180,10 +181,17 @@ def dataset_columns(path: str | Path) -> DatasetPreview:
             df = pl.read_excel(p)
         else:
             df = pl.read_csv(
-                p, n_rows=5000, infer_schema_length=2000, separator="\t" if suffix == ".tsv" else ","
-            )
+                p, n_rows=5000, infer_schema_length=2000, separator="\t" if suffix == ".tsv" else ",",
+                encoding="utf8-lossy",
+            )  # fmt: skip
+    except pl.exceptions.NoDataError as exc:
+        raise ServiceError(f"could not read {p.name}: the file is empty") from exc
     except Exception as exc:  # noqa: BLE001
-        raise ServiceError(f"could not read {p.name}: {exc}") from exc
+        reason = str(exc).strip().splitlines()[0][:200] if str(exc).strip() else type(exc).__name__
+        raise ServiceError(
+            f"could not read {p.name}. Check that it really is a {suffix} table with one header row. "
+            f"({reason})"
+        ) from exc
     cols = [ColumnInfo(name=n, dtype=str(t)) for n, t in df.schema.items()]
     return DatasetPreview(path=str(p), n_columns=len(cols), n_rows_read=df.height, columns=cols)
 
@@ -253,8 +261,11 @@ def list_profiles() -> list[ProfileInfo]:
         prof = cfg.profiles.get(name)
         if prof is None:
             continue
-        env = prof.requires_env
+        provider = cfg.providers.get(prof.provider)
+        env = prof.requires_env or (provider.api_key_env if provider else None)
         models = sorted({prof.default.model} | {m.model for m in prof.roles.values()})
+        if prof.is_offline_recipe:
+            models = []
         out.append(
             ProfileInfo(
                 name=name,

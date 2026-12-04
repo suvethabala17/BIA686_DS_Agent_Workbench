@@ -29,7 +29,15 @@ import polars as pl
 from pydantic import BaseModel, ConfigDict, Field
 
 from dsagent.agents.auditor import evidence_problems, prose_problems
-from dsagent.agents.common import call_tool, load_tool_output, missing_check_problems, run_names
+from dsagent.agents.common import (
+    THRESHOLD_RULE,
+    THRESHOLD_SOURCE,
+    call_tool,
+    load_tool_output,
+    missing_check_problems,
+    run_names,
+    threshold_source_problems,
+)
 from dsagent.agents.explainer import selected_ref
 from dsagent.agents.runtime import AgentRuntime, AgentSpec, Submission, TurnResult
 from dsagent.core.context import ToolContext
@@ -485,7 +493,9 @@ def fallback_narrative(state: RunState, ctx: ToolContext) -> ReportNarrative:
     need = ("selected model family", "primary metric", "cross-validated score (train)", "held-out test score")
     if not all(k in f for k in need):
         return ReportNarrative(executive_summary="The run finished; see the sections below for the results.")
+    thresholded = any(r.tool == "threshold_analysis" and r.ok for r in state.tool_calls)
     return ReportNarrative(
+        limitations=THRESHOLD_SOURCE if thresholded else "",
         executive_summary=(
             f"The selected model is {f['selected model family']}, scored by {f['primary metric']}. Cross-validation on "
             f"the training split gave {f['cross-validated score (train)']}; on the held-out test split, used once, it "
@@ -516,6 +526,7 @@ def narrative_task(state: RunState, ctx: ToolContext) -> str:
         f"Decisions recorded for this run, with the reasons given at the time (use them to say WHY a column was "
         f"excluded; never claim a reason is missing when one is listed):\n{decisions_text(state)}\n"
         f"Facts you may cite (copy the placeholder exactly; code fills the value):\n{lines}\n"
+        f"{THRESHOLD_RULE}\n"
         "Cover: what was predicted and how well (CV vs held-out test), what was excluded and why, what drives the "
         "predictions, whether each target the user stated was met (from the goal facts, if listed), and the main "
         "caveat. Put caveats in `limitations` and 1-3 suggestions in `next_steps`. "
@@ -539,8 +550,10 @@ def write_report_narrative(
         problems += prose_problems(n.limitations, "limitations", resolver, names) if n.limitations else []
         for i, t in enumerate(n.next_steps):
             problems += prose_problems(t, f"next_steps[{i}]", resolver, names)
+            problems += threshold_source_problems(t, f"next_steps[{i}]")
         for where, text in (("executive_summary", n.executive_summary), ("limitations", n.limitations or "")):
             problems += missing_check_problems(text, where, state)
+            problems += threshold_source_problems(text, where)
         return problems
 
     submission = Submission(

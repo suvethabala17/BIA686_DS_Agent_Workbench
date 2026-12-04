@@ -206,6 +206,12 @@ class _Builder:
     def header(self) -> None:
         s, d = self.s, self.s.dataset
         self.add("h1", "Data science report")
+        if s.mode == "autopilot":
+            self.add(
+                "note",
+                "Autopilot — no AI reasoning. A fixed recipe ran the analysis and every sentence is a template "
+                "filled with tool results. Nothing judged what the columns mean.",
+            )
         meta = [
             ("Run", s.run_id),
             ("Dataset", f"{d.filename} ({d.n_rows_used} rows, {d.n_cols} columns)"),

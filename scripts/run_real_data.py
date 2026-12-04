@@ -2,6 +2,7 @@
 
     uv run python scripts/run_real_data.py                       # every dataset, claude_dev, no cache
     uv run python scripts/run_real_data.py adult telco_churn     # some of them
+    uv run python scripts/run_real_data.py --profile autopilot   # free, no API key; -> real-autopilot/
     uv run python scripts/run_real_data.py --summary             # just print the results table
 
 Datasets are fetched from OpenML on first use into data/real/ (gitignored). Each run is saved under
@@ -38,14 +39,14 @@ def _final(state: RunState, paths: RunPaths) -> dict | None:
     return None
 
 
-def run_one(name: str, profile: str) -> dict:
+def run_one(name: str, profile: str, out: Path) -> dict:
     ds = REAL_DATASETS[name]
     path = fetch(name)
     t0 = time.perf_counter()
     rec: dict = {"dataset": name, "profile": profile, "target": ds.target, "task_type": ds.task_type}
     try:
         res = run_agents(
-            path, ds.goal, target=ds.target, profile=profile, runs_root=OUT / "runs", enable_cache=False
+            path, ds.goal, target=ds.target, profile=profile, runs_root=out / "runs", enable_cache=False
         )
     except Exception as exc:  # noqa: BLE001 - a crash is a result
         logging.exception("run crashed")
@@ -54,7 +55,7 @@ def run_one(name: str, profile: str) -> dict:
         )
         return rec
     s = res.state
-    paths = RunPaths.for_run(s.run_id, OUT / "runs")
+    paths = RunPaths.for_run(s.run_id, out / "runs")
     u = res.llm.usage
     fe = _final(s, paths)
     rec.update(
@@ -101,13 +102,13 @@ def _f(v, nd=4) -> str:
     return "—" if v is None else f"{v:.{nd}f}"
 
 
-def summary_table() -> str:
+def summary_table(out: Path = OUT) -> str:
     rows = [
         "| Dataset | Rows × cols | Metric | Model | CV (mean ± sd) | Held-out | Naive held-out | Runtime | Cost | Sign-off |",
         "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for name in REAL_DATASETS:
-        f = OUT / f"{name}.json"
+        f = out / f"{name}.json"
         if not f.exists():
             continue
         r = json.loads(f.read_text(encoding="utf-8"))
@@ -127,26 +128,29 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("datasets", nargs="*", help=f"default: all of {list(REAL_DATASETS)}")
     ap.add_argument("--profile", default="claude_dev")
+    ap.add_argument("--out", type=Path, help="results folder (default: real for claude_dev, else real-<profile>)")
     ap.add_argument("--max-usd", type=float, default=1.0, help="stop starting runs once this much is spent")
     ap.add_argument("--summary", action="store_true", help="only print the results table")
     args = ap.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(name)s %(message)s")
+    # a different profile never overwrites the claude_dev records
+    out = args.out or (OUT if args.profile == "claude_dev" else OUT.with_name(f"real-{args.profile}"))
     if args.summary:
-        print(summary_table())
+        print(summary_table(out))
         return 0
     load_dotenv()  # key values are never printed
-    OUT.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)
     spent = 0.0
     for name in args.datasets or list(REAL_DATASETS):
         if spent >= args.max_usd:
             print(f"budget reached (${spent:.3f} >= ${args.max_usd}); not starting {name}")
             break
         print(f"--- {name} ...", flush=True)
-        rec = run_one(name, args.profile)
+        rec = run_one(name, args.profile, out)
         spent += rec.get("cost_usd", 0.0) or 0.0
-        (OUT / f"{name}.json").write_text(json.dumps(rec, indent=1, default=str), encoding="utf-8")
+        (out / f"{name}.json").write_text(json.dumps(rec, indent=1, default=str), encoding="utf-8")
         print(
             f"    {rec['status']}  {rec.get('seconds', 0):.0f}s  ${rec.get('cost_usd', 0):.4f}  "
             f"{rec.get('metric')}: CV {_f(rec.get('cv_mean'))} test {_f(rec.get('test_score'))} "
@@ -156,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
         for w in rec.get("failed_tools", []) + rec.get("failed_steps", []):
             print(f"    ! {w}")
     print(f"spent this invocation: ${spent:.4f}")
-    print(summary_table())
+    print(summary_table(out))
     return 0
 
 

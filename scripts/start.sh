@@ -28,11 +28,11 @@ uv sync --frozen
 step "Checking .env"
 if [ ! -f .env ]; then
   cp .env.example .env
-  echo "Created .env from .env.example. Add at least one API key (ANTHROPIC_API_KEY for the default claude_dev"
-  echo "profile; GROQ_API_KEY or GEMINI_API_KEY for the free tiers), then run this script again."
+  echo "Created .env from .env.example. You do not need a key: Autopilot mode is free and uses no AI."
+  echo "For AI agents mode add ANTHROPIC_API_KEY (or GROQ_API_KEY / GEMINI_API_KEY) to .env."
 fi
 if ! uv run python scripts/check_llm_keys.py --keys-only; then
-  echo "The dashboard will start, but agent runs need a key. You can still browse past runs and evals."
+  echo "No API key found. That is fine: Autopilot runs work. AI agents mode needs a key."
 fi
 
 # ---- 4. the dashboard, then the browser ----

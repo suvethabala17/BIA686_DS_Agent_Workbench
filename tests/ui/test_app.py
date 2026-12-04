@@ -208,7 +208,7 @@ def test_the_sidebar_form_in_the_entry_script(ui_env):
     assert [h.value for h in at.sidebar.header] == ["New analysis"]
     assert at.sidebar.radio(key="src").value == "Upload a file"
     assert at.sidebar.button(key="run").disabled  # no file, no goal
-    assert at.sidebar.selectbox(key="profile").options == ["claude_dev", "claude", "backup", "dev"]
+    assert at.sidebar.selectbox(key="profile").options == ["autopilot", "claude_dev", "claude", "backup", "dev"]
     at.sidebar.radio(key="src").set_value("Demo dataset").run()
     assert not at.exception
     assert at.sidebar.selectbox(key="bench").value == "leaky_churn"

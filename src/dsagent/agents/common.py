@@ -91,6 +91,41 @@ def missing_check_problems(text: str, where: str, state: RunState) -> list[str]:
             break
     return problems
 
+# where a decision threshold comes from: threshold_analysis uses OUT-OF-FOLD predictions on the train split
+THRESHOLD_SOURCE = (
+    "The decision threshold was chosen on cross-validation (out-of-fold) predictions from the training data, "
+    "not on the held-out test split."
+)
+THRESHOLD_RULE = (
+    "A decision threshold (threshold_analysis) is chosen on cross-validation predictions from the TRAINING data. "
+    "If you mention where it was chosen, say exactly that; never say it was chosen on the evaluation, test or "
+    "held-out data."
+)
+_WRONG_SOURCE = re.compile(
+    r"\b(?:chosen|selected|picked|tuned|set|optimi[sz]ed|determined|derived|fitted|calibrated)\b"
+    r"(?:\s+(?!not\b|never\b)[\w-]+){0,2}?\s+(?:on|from|using|against)\s+(?:the\s+)?(?:very\s+)?(?:same\s+)?"
+    r"(?:final\s+)?(?:evaluation|eval|test(?:ing)?|held[\s-]?out|hold[\s-]?out)\b",
+    re.IGNORECASE,
+)
+
+
+def threshold_source_problems(text: str, where: str) -> list[str]:
+    """Reject prose saying the decision threshold was chosen on the evaluation / test / held-out data. It was
+    not: ``threshold_analysis`` only ever sees out-of-fold predictions on the train split. Purely textual."""
+    problems: list[str] = []
+    for sentence in _SENTENCE.split(text or ""):
+        if not re.search(r"threshold|cut[\s-]?off", sentence, re.IGNORECASE):
+            continue
+        m = _WRONG_SOURCE.search(sentence)
+        if m is None or re.search(r"\b(?:not|never)\s+$", sentence[: m.start()], re.IGNORECASE):
+            continue
+        problems.append(
+            f'{where} says the threshold was "{m.group(0)}", which is wrong: it was chosen on cross-validation '
+            "(out-of-fold) predictions from the training data; rewrite that sentence"
+        )
+    return problems
+
+
 FindingCategory = Literal[
     "profile", "quality", "leakage", "feature", "model", "tuning", "explain", "critique"
 ]
@@ -127,6 +162,7 @@ def finding_problems(
         problems += prose_problems(f.title, f"{tag} title", resolver, names)
         problems += prose_problems(f.detail, f"{tag} detail", resolver, names)
         problems += missing_check_problems(f"{f.title}. {f.detail}", tag, state)
+        problems += threshold_source_problems(f"{f.title}. {f.detail}", tag)
         problems += evidence_problems(f.evidence, resolver, tag)
         unknown = [c for c in f.columns if c not in columns]
         if unknown:

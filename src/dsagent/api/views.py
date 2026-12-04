@@ -7,6 +7,7 @@ an em dash. Reads only; nothing is written.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from pathlib import Path
@@ -359,9 +360,16 @@ def _blocked_columns(d: dict[str, Any], leak: dict[str, Any] | None) -> list[dic
     for col in d["excluded_columns"]:
         dec = by_col.get(col, {})
         row = rows.get(col, {})
+        evidence = dec.get("evidence") or []
         out.append(
             {
                 "column": col,
+                "plain_reason": plain.exclusion_reason(
+                    dec.get("by", "principal"),
+                    evidence[0]["tool"] if evidence else None,
+                    dec.get("rationale", ""),
+                    d["dataset"].get("target"),
+                ),
                 "by": dec.get("by", "principal"),
                 "rationale": dec.get("rationale", ""),
                 "screen_score": row.get("cv_score"),
@@ -730,6 +738,7 @@ def build_dashboard(run_key: str) -> dict[str, Any]:
             "goal": d["goal"],
             "dataset": ds,
             "profile": st.profile,
+            "mode": state.mode,
             "stop_reason": h.get("stop_reason"),
             "llm_cache": st.llm_cache,  # False: a fresh run, every agent timing is real
             "task_type": state.dataset.task_type,
@@ -737,6 +746,10 @@ def build_dashboard(run_key: str) -> dict[str, Any]:
         },
         "headline": h,
         "kpis": kpis,
+        # the simple view: what was left out and why, in everyday words
+        "key_decisions": [
+            {"column": b["column"], "by": b["by"], "reason": b["plain_reason"]} for b in blocked
+        ],
         "diagnostics": diagnostics,
         "audit": audit,
         "models": models,
@@ -830,8 +843,75 @@ def list_artifacts(run_key: str) -> list[dict[str, Any]]:
 # ======================================================================================================
 # datasets
 # ======================================================================================================
+MIN_ROWS = 50  # below this, a held-out split plus 5-fold cross-validation means nothing
+MIN_CLASS_ROWS = 10
+PREVIEW_ROWS = 8
+
+
+def _read_head(p: Path, n: int | None) -> pl.DataFrame:
+    suffix = p.suffix.lower()
+    if suffix in (".csv", ".tsv"):
+        return pl.read_csv(
+            p, n_rows=n, infer_schema_length=2000, separator="\t" if suffix == ".tsv" else ",",
+            encoding="utf8-lossy", truncate_ragged_lines=True,
+        )  # fmt: skip
+    if suffix in (".parquet", ".pq"):
+        return pl.scan_parquet(p).head(n).collect() if n else pl.read_parquet(p)
+    df = pl.read_excel(p)
+    return df.head(n) if n else df
+
+
+def _cell(v: Any) -> str | None:
+    if v is None:
+        return None
+    text = str(v)
+    return text if len(text) <= 40 else text[:39] + "…"
+
+
+def _not_a_target(s: pl.Series, name: str, whole_file: bool) -> str | None:
+    """Why this column cannot be predicted, in everyday words, or None. Counts are only trusted when ``s``
+    holds every row of the file."""
+    from dsagent.core.loading import infer_column_meta, infer_task_type
+
+    meta = infer_column_meta(s.to_frame(name))[0]
+    if meta.semantic_type == "id_like":
+        return "looks like an ID"
+    if meta.semantic_type == "text":
+        return "free text"
+    if meta.semantic_type == "datetime":
+        return "a date"
+    if not whole_file:
+        return None
+    present = s.drop_nulls()
+    if present.n_unique() < 2:
+        return "only one value"
+    if present.len() < 0.5 * s.len():
+        return "mostly empty"
+    task = infer_task_type(s)[0]
+    if task is None:
+        return "too many different text values"
+    if task in ("binary", "multiclass") and int(present.value_counts()["count"].min()) < MIN_CLASS_ROWS:
+        return f"some outcomes have fewer than {MIN_CLASS_ROWS} rows"
+    return None
+
+
+def _example_goals(target: str, task: str | None) -> list[str]:
+    if task == "regression":
+        return [
+            f"Estimate {target} for new rows and show what drives it",
+            f"Predict {target} as accurately as possible",
+            f"Which factors matter most for {target}?",
+        ]
+    return [
+        f"Predict {target} and tell me what drives it",
+        f"Predict {target} with recall of at least 70%",
+        f"Which factors matter most for {target}?",
+    ]
+
+
 def inspect_dataset(path: str | Path, goal_text: str | None = None) -> dict[str, Any]:
-    """Columns, row count and suggested targets for the target dropdown. Reads the schema and a sample only."""
+    """What the setup screen shows a PERSON after an upload: columns, row count, the first rows, plausible
+    targets with example goals, and the problems that would stop a run. None of this reaches an agent."""
     from dsagent.core.context import ToolContext
     from dsagent.tools.profiling import SuggestTargetsInput, suggest_targets
 
@@ -841,9 +921,11 @@ def inspect_dataset(path: str | Path, goal_text: str | None = None) -> dict[str,
     n_rows: int | None = None
     try:
         if suffix in (".csv", ".tsv"):
-            n_rows = int(
-                pl.scan_csv(p, separator="\t" if suffix == ".tsv" else ",").select(pl.len()).collect().item()
-            )
+            lazy = pl.scan_csv(
+                p, separator="\t" if suffix == ".tsv" else ",", encoding="utf8-lossy",
+                truncate_ragged_lines=True, infer_schema=False,
+            )  # fmt: skip
+            n_rows = int(lazy.select(pl.len()).collect().item())
         elif suffix in (".parquet", ".pq"):
             n_rows = int(pl.scan_parquet(p).select(pl.len()).collect().item())
         else:
@@ -851,30 +933,61 @@ def inspect_dataset(path: str | Path, goal_text: str | None = None) -> dict[str,
     except Exception:  # noqa: BLE001
         n_rows = prev.n_rows_read
     suggestions: list[dict[str, Any]] = []
+    unusable: dict[str, str] = {}
+    preview: list[list[str | None]] = []
     try:
-        if suffix in (".csv", ".tsv"):
-            sample = pl.read_csv(
-                p, n_rows=5000, infer_schema_length=2000, separator="\t" if suffix == ".tsv" else ","
+        sample = _read_head(p, 5000)
+        preview = [[_cell(v) for v in row] for row in sample.head(PREVIEW_ROWS).rows()]
+        whole = n_rows is not None and n_rows <= sample.height
+        for name in sample.columns:
+            why = _not_a_target(sample[name], name, whole)
+            if why:
+                unusable[name] = why
+        if sample.height:
+            out = suggest_targets(
+                ToolContext.from_frame(sample, scope="pre_split"),
+                SuggestTargetsInput(goal_text=goal_text, top_n=20),
             )
-        elif suffix in (".parquet", ".pq"):
-            sample = pl.scan_parquet(p).head(5000).collect()
-        else:
-            sample = pl.read_excel(p).head(5000)
-        out = suggest_targets(
-            ToolContext.from_frame(sample, scope="pre_split"),
-            SuggestTargetsInput(goal_text=goal_text, top_n=5),
+            suggestions = [
+                {"column": c.column, "task_type": c.task_type, "reasons": c.reasons}
+                for c in out.candidates
+                if c.column not in unusable
+            ][:5]
+    except Exception:  # noqa: BLE001 - the preview and suggestions are conveniences
+        logger.exception("dataset preview failed")
+    names = [c.name for c in prev.columns]
+    problems: list[str] = []
+    if not n_rows:
+        problems.append("This file has column names but no rows of data.")
+    elif n_rows < MIN_ROWS:
+        problems.append(
+            f"This file has only {n_rows} rows. At least {MIN_ROWS} are needed to train a model and test it "
+            "honestly; a few hundred or more works much better."
         )
-        suggestions = [
-            {"column": c.column, "task_type": c.task_type, "reasons": c.reasons} for c in out.candidates
-        ]
-    except Exception:  # noqa: BLE001 - suggestions are a convenience
-        logger.exception("target suggestion failed")
+    if len(names) < 2:
+        problems.append(
+            "This file has only one column. A model needs the column you want to predict and at least one "
+            "other column to predict it from. If the file has several, check the separator (CSV uses commas)."
+        )
+    elif n_rows and all(n in unusable for n in names):
+        problems.append(
+            "No column can be predicted: every column is an ID, free text, a date, empty or has a single value."
+        )
+    top = suggestions[0] if suggestions else None
     return {
         "filename": p.name,
         "n_rows": n_rows,
         "n_columns": prev.n_columns,
         "columns": [c.model_dump() for c in prev.columns],
+        "preview": preview,
         "suggested_targets": suggestions,
+        "unusable_targets": unusable,
+        "example_goals": (
+            [{"text": g, "target": top["column"]} for g in _example_goals(top["column"], top["task_type"])]
+            if top
+            else []
+        ),
+        "problems": problems,
     }
 
 
@@ -900,6 +1013,19 @@ COMPARE_ROWS: list[tuple[str, str, str, bool]] = [
 def eval_detail(eval_id: str) -> dict[str, Any]:
     sc = service.load_eval(eval_id)
     return {**sc, "run_keys": service.eval_run_keys(eval_id)}
+
+
+def autopilot_comparison() -> dict[str, Any]:
+    """The table behind docs/AUTOPILOT_VS_AGENTS.md, as written by ``scripts/compare_autopilot.py``.
+    Empty when it has not been built."""
+    path = service.evals_root() / "autopilot_vs_agents.json"
+    if not path.is_file():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        logger.warning("%s is not valid JSON", path)
+        return {}
 
 
 def eval_compare(a: str, b: str, profile: str | None = None) -> dict[str, Any]:

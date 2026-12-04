@@ -83,7 +83,7 @@ def test_datasets_and_profiles(client):
     assert {"leaky_churn", "clean_housing", "temporal_default"} <= names
     assert all(b["suggested_goal"] and b["target"] for b in client.get("/api/datasets").json())
     profs = client.get("/api/profiles").json()
-    assert [p["name"] for p in profs] == ["claude_dev", "claude", "backup", "dev"]
+    assert [p["name"] for p in profs] == ["autopilot", "claude_dev", "claude", "backup", "dev"]
     assert all("hint" in p and "key_set" in p for p in profs)
     assert "x" not in {str(p.get("key_value")) for p in profs}  # a key is reported as set / not set, never shown
 

@@ -56,12 +56,12 @@ if ($LASTEXITCODE -ne 0) { throw "uv sync failed" }
 Write-Step "Checking .env"
 if (-not (Test-Path ".env")) {
     Copy-Item ".env.example" ".env"
-    Write-Host "Created .env from .env.example. Add at least one API key to it (ANTHROPIC_API_KEY for the default"
-    Write-Host "claude_dev profile; GROQ_API_KEY or GEMINI_API_KEY for the free tiers), then run this script again."
+    Write-Host "Created .env from .env.example. You do not need a key: Autopilot mode is free and uses no AI."
+    Write-Host "For AI agents mode add ANTHROPIC_API_KEY (or GROQ_API_KEY / GEMINI_API_KEY) to .env."
 }
 Invoke-Uv run python scripts/check_llm_keys.py --keys-only
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "The dashboard will start, but agent runs need a key. You can still browse past runs and evals." -ForegroundColor Yellow
+    Write-Host "No API key found. That is fine: Autopilot runs work. AI agents mode needs a key." -ForegroundColor Yellow
 }
 
 # ---- 4. the dashboard (FastAPI + the static web app), then the browser ----

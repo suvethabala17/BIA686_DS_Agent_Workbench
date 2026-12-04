@@ -472,6 +472,23 @@ labelled it "high", nothing excluded it, the Critic signed off CV 0.836 vs the h
   start the API + dashboard, open the browser), `Dockerfile` + `docker-compose.yml` (no secrets in the image;
   `.env` mounted read-only at runtime; optional), `.github/workflows/ci.yml` (ruff + fast tests, no keys).
 
+### Phase 7: first-time experience and Autopilot
+
+- **Autopilot** (`dsagent.agents.autopilot`, profile `autopilot`, `provider: none`) runs the same graph, tool
+  batteries, leak policy, validators, final evaluation and report as the agent mode. Only the LLM turns are
+  replaced: `AutopilotRuntime.run_turn` builds each submission with a deterministic writer and passes it through
+  the same validator an agent's submission faces. Prose is templates with `{{ref:...}}` placeholders. The adapter
+  gets a completion function that raises, so an accidental LLM call fails loudly. The profile never falls back to a
+  model. `RunState.mode` records it (a resumed run stays in its mode), and the report says
+  "Autopilot — no AI reasoning". It never guesses a target: without one it accepts only a column the goal names.
+- **Dashboard.** A load shows the welcome screen; a past run opens only from the header menu or a `#run=` link.
+  Setup is one step at a time (preview, goal with examples, target, mode, run). `POST /api/datasets/inspect` also
+  returns the first rows, columns that cannot be a target (with the reason), example goals and blocking problems.
+  That preview is for the person; agents still get no rows. Results default to a simple view; *Show full analysis*
+  reveals the rest (remembered in `localStorage`). Plain English is on by default.
+- **Comparison.** `scripts/compare_autopilot.py` builds `evals/results/autopilot_vs_agents.json` from saved runs;
+  see [AUTOPILOT_VS_AGENTS.md](AUTOPILOT_VS_AGENTS.md) and the Evaluation page.
+
 ## 5. LLM layer (`dsagent.llm`)
 
 - `config/llm.yaml` defines **profiles**: `claude_dev` (the default: every agent on `claude-haiku-5-5`), `claude`

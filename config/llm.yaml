@@ -2,7 +2,7 @@
 # Model strings use LiteLLM's "<provider>/<model>" convention.
 # Model choices verified against provider docs on 2026-11-17. Re-check before the final demo.
 #
-# Switch profile for a run:  scripts/run_agents.py --profile claude_dev|claude|dev|backup|offline
+# Switch profile for a run:  scripts/run_agents.py --profile autopilot|claude_dev|claude|dev|backup|offline
 
 active_profile: claude_dev     # default profile for every agent
 
@@ -57,6 +57,13 @@ providers:
 # Cost: LiteLLM prices each call from its own model table. A model can also carry explicit
 # `price_in_per_mtok` / `price_out_per_mtok` (USD per million tokens), used only when LiteLLM has no price.
 profiles:
+  autopilot:
+    # No LLM at all: a fixed, deterministic recipe (dsagent.agents.autopilot) with template prose. Free, needs no
+    # API key, never falls back to a model.
+    provider: none
+    default: { model: none/autopilot }
+    roles: {}
+
   claude_dev:
     # Development default: every agent (Principal and Critic included) on Haiku. Cheap and fast.
     provider: anthropic

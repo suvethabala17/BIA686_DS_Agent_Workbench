@@ -4,12 +4,18 @@ Upload a table, say what you want to predict, and a team of AI agents builds you
 audit the data, block the columns that give the answer away, engineer and test features, compare and tune
 models, explain them, and review each other's work. You get a report and a model you can use on new data.
 
+**No API key? Use Autopilot.** The same pipeline runs as a fixed, deterministic recipe with no AI at all: free,
+offline, and labelled as such in the report. AI agents mode (about 2 cents per run) adds judgement about what your
+columns mean. [How the two compare](docs/AUTOPILOT_VS_AGENTS.md).
+
 **Tools compute, agents decide.** Every number you see (scores, counts, SHAP values, thresholds) comes from
 deterministic Python code, never from the language model. The agents choose which tools to run, read the
 results, and write the explanations. Their prose may only cite numbers as references to saved tool outputs, and
 code checks every reference.
 
-![The dashboard after a run on the Telco churn data](docs/img/dashboard.png)
+![The welcome screen](docs/img/welcome.png)
+
+![The simple results view after an Autopilot run](docs/img/dashboard.png)
 
 ## What you get
 
@@ -18,7 +24,10 @@ code checks every reference.
   bring one back, and the report flags it in red.
 - **A held-out test split that is used once.** It is created at upload and read exactly once, by the final
   evaluation, after the Critic agent has signed off. Model selection, tuning and SHAP never see it.
-- **You stay in charge.** With *Review decisions* on (the default in the dashboard), the run pauses after the
+- **Made for a first visit.** The dashboard opens on a welcome screen, then walks through one step at a time:
+  upload, check the preview, say the goal, pick the target, choose the mode, run. Results start as a short summary
+  with the top drivers and the key decisions; *Show full analysis* opens everything else.
+- **You stay in charge.** With *Let me check which columns get excluded* ticked (the default), the run pauses after the
   audit so you can approve or override every exclusion before any model is trained. The pause is saved to disk,
   so a restart loses nothing.
 - **A usable model.** The final pipeline (preprocessing + model) is saved with
@@ -44,9 +53,9 @@ planted leak. Keeping it shows what an override looks like; it is not a recommen
 
 ## Quick start
 
-You need Python 3.12 or 3.13 and an API key for at least one LLM provider. The default profile `claude_dev` (Claude
-Haiku) costs about 2 cents per run. The free Groq and Gemini tiers also work, but they are slower and
-rate-limited.
+You need Python 3.12 or 3.13. **No API key is needed** for Autopilot mode. For AI agents mode add a key for at
+least one provider: the default profile `claude_dev` (Claude Haiku) costs about 2 cents per run; the free Groq and
+Gemini tiers also work, but they are slower and rate-limited.
 
 **Windows (PowerShell):**
 
@@ -64,14 +73,14 @@ git clone <this repo> && cd BIA686_DS_Agent_Workbench
 
 The script installs [uv](https://docs.astral.sh/uv/) if it is missing and syncs the virtual environment. On the
 first run it creates `.env` from `.env.example`. It then reports which API keys are set (never their values),
-starts the dashboard at <http://127.0.0.1:8000/> and opens your browser. Put your key in `.env`:
+starts the dashboard at <http://127.0.0.1:8000/> and opens your browser. For AI agents mode, put a key in `.env`:
 
 ```
 ANTHROPIC_API_KEY=...      # or GROQ_API_KEY / GEMINI_API_KEY
 ```
 
-Then pick a sample dataset (or upload a CSV / Parquet / Excel file), state a goal such as *"predict which
-customers will churn and tell me what drives it"*, and press **Run Agents**.
+Then upload a CSV / Parquet / Excel file (or try a sample dataset), say what you want to predict, choose
+**Autopilot** or **AI agents**, and press **Run**.
 
 **Docker (optional):** `docker compose up --build`, then open <http://localhost:8000/>. The image contains no
 secrets. `.env` is mounted read-only at runtime, and runs persist in `./runs`.
@@ -79,7 +88,7 @@ secrets. `.env` is mounted read-only at runtime, and runs persist in `./runs`.
 **Command line:**
 
 ```powershell
-uv run python scripts/run_agents.py --data data/benchmarks/leaky_churn.csv --goal "predict which customers will churn" --profile claude_dev
+uv run python scripts/run_agents.py --data data/benchmarks/leaky_churn.csv --goal "predict which customers will churn" --target churned --profile autopilot
 ```
 
 ## How it works

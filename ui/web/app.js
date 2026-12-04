@@ -25,6 +25,7 @@ const S = {
   runKey: null, status: null, results: null, events: [], seen: new Set(), cursor: "0.0", sig: "", filter: null, drawer: null,
   tab: "diag", plain: false, datasets: [], profiles: [], runs: [], sel: null, curveIdx: 0, timer: null, evals: null, evalId: null,
   evalData: null, compare: null, thr: null,
+  view: "welcome", full: false, flow: null, samplesOpen: false, simpleScore: false, active: null, avp: undefined,
 };
 const GROUP = { principal: "principal", data_auditor: "auditor", policy: "guard", feature_engineer: "features", model_builder: "models", explainer: "explain", critic: "critic" };
 const TEAM_LABEL = { principal: "Principal", auditor: "Data Auditor", guard: "Leakage Guard", features: "Feature Engineer", models: "Model Builder", explain: "Explainer", critic: "Critic", final: "Final Evaluation", report: "Report", system: "System" };
@@ -86,35 +87,18 @@ function gcard(titleTxt, tip, body, o = {}) {
 const waiting = msg => `<div class="waiting">${esc(msg)}</div>`;
 const chip = (txt, kind = "mute") => `<span class="chip ${kind}">${esc(txt)}</span>`;
 
-/* ---------- header, selection ---------- */
+/* ---------- header ---------- */
 function renderPill() {
-  const r = S.results && S.runKey ? S.results.run : null;
-  let d = null;
-  if (r) d = { name: r.dataset.filename, rows: r.dataset.rows, cols: r.dataset.cols, target: r.dataset.target };
-  else if (S.sel) d = { name: S.sel.filename, rows: S.sel.n_rows, cols: S.sel.n_columns, target: $("#targetSelect").value || null };
-  $("#datasetPill").innerHTML = d
-    ? `<b class="p-name" title="${esc(d.name)}">${esc(d.name)}</b><span class="sep p-dims-sep">|</span><span class="mono p-dims">${int(d.rows)} × ${int(d.cols)}</span><span class="sep">|</span><span>target <span class="tgt mono">${d.target ? esc(d.target) : "—"}</span></span>`
-    : '<span class="pill-empty">No dataset selected</span>';
-}
-function renderProfiles() {
-  const sel = $("#profileSelect");
-  if (sel.options.length) return;
-  sel.innerHTML = S.profiles.map(p => `<option value="${esc(p.name)}" ${p.default ? "selected" : ""}>${esc(p.name)}${p.key_set ? "" : " (no key)"}</option>`).join("");
-  profileHint();
-}
-function profileHint() {
-  const p = S.profiles.find(x => x.name === $("#profileSelect").value);
-  $("#profileSelect").title = p ? `${p.hint}  Models: ${p.models}` : "";
-  const h = $("#profileHint");
-  h.textContent = p ? p.hint + (p.key_set ? "" : " — API key not set.") : "";
-  h.style.display = "block";
+  const el = $("#datasetPill");
+  const r = S.view === "run" && S.results && S.runKey ? S.results.run : null;
+  const d = r ? { name: r.dataset.filename, rows: r.dataset.rows, cols: r.dataset.cols, target: r.dataset.target } : null;
+  el.classList.toggle("hidden", !d);
+  el.innerHTML = d ? `<b class="p-name" title="${esc(d.name)}">${esc(d.name)}</b><span class="sep p-dims-sep">|</span><span class="mono p-dims">${int(d.rows)} × ${int(d.cols)}</span><span class="sep">|</span><span>target <span class="tgt mono">${d.target ? esc(d.target) : "—"}</span></span>` : "";
 }
 /* past runs: a menu grouped into the user's own runs and evaluation runs, newest first, LOCAL time, searchable */
 const runTime = r => Date.parse(r.created_iso || (r.created ? r.created.replace(" ", "T") + "Z" : "")) || 0;
 const STATE_KIND = { finished: "good", running: "info", failed: "bad", stopped: "warn", interrupted: "warn" };
 function renderPast() {
-  const cur = S.runs.find(r => r.api_id === S.runKey);
-  $("#pastBtn").innerHTML = `<span class="pb-label">${cur ? esc(localWhen(cur.created_iso)) + " · " + esc(cur.dataset || "?") : "Past runs"}</span><span class="caret">▾</span>`;
   const menu = $("#pastMenu");
   if (menu.classList.contains("hidden")) return;
   const q = (S.pastQ || "").trim().toLowerCase();
@@ -127,7 +111,7 @@ function renderPast() {
   const mine = sorted.filter(r => r.source === "runs" && match(r)), evals = sorted.filter(r => r.source !== "runs" && match(r));
   const search = S.runs.length > 15 ? `<input id="pastSearch" class="pm-search" type="search" placeholder="Search ${S.runs.length} runs…" value="${esc(S.pastQ || "")}" autocomplete="off">` : "";
   const keep = document.activeElement && document.activeElement.id === "pastSearch";
-  menu.innerHTML = `${search}<button class="pm-item pm-new" data-run="__new">➕ New analysis</button><div class="pm-list">${group("My runs", mine)}${group("Evaluation runs", evals)}${!mine.length && !evals.length ? '<div class="mini" style="padding:10px">No run matches.</div>' : ""}</div>`;
+  menu.innerHTML = `${search}<button class="pm-item pm-new" data-run="__new">+ New analysis</button><div class="pm-list">${group("My runs", mine)}${group("Evaluation runs", evals)}${!mine.length && !evals.length ? `<div class="mini" style="padding:10px">${S.runs.length ? "No run matches." : "No runs yet."}</div>` : ""}</div>`;
   if (keep) { const s = $("#pastSearch"); s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
 }
 function togglePast(open) {
@@ -136,57 +120,10 @@ function togglePast(open) {
   m.classList.toggle("hidden", !on);
   if (on) { renderPast(); const s = $("#pastSearch"); if (s) s.focus(); }
 }
-function fillTargets(info) {
-  const sel = $("#targetSelect");
-  const sug = (info.suggested_targets || []).map(s => s.column);
-  const preferred = info.suggested_target || sug[0] || "";
-  const cols = info.columns.map(c => c.name);
-  const order = [...new Set([...sug, ...cols])];
-  sel.innerHTML = '<option value="">Auto-detect</option>' + order.map(c => `<option value="${esc(c)}">${sug.includes(c) ? "★ " : ""}${esc(c)}</option>`).join("");
-  sel.value = preferred;
-}
-async function pickBenchmark(name) {
-  try {
-    const fd = new FormData(); fd.set("benchmark", name);
-    const info = await api("/api/datasets/inspect", { method: "POST", body: fd });
-    S.sel = { benchmark: name, filename: info.filename, n_rows: info.n_rows, n_columns: info.n_columns };
-    fillTargets(info);
-    $("#goalInput").value = info.suggested_goal || "";
-    S.runKey = null; S.results = null; S.status = null; render();
-    notice(`Loaded the ${name} sample. Edit the goal if you like, then press Run Agents.`, "ok");
-  } catch (e) { notice(e.message); }
-}
-async function onUpload(file) {
-  if (!file) return;
-  try {
-    const fd = new FormData(); fd.set("file", file);
-    const info = await api("/api/datasets/inspect", { method: "POST", body: fd });
-    S.sel = { upload_id: info.upload_id, filename: info.filename, n_rows: info.n_rows, n_columns: info.n_columns };
-    fillTargets(info);
-    S.runKey = null; S.results = null; S.status = null; render();
-    notice(`${info.filename}: ${info.n_rows} rows, ${info.n_columns} columns. Pick a target (or let the Principal choose) and state a goal.`, "ok");
-  } catch (e) { notice(e.message); }
-}
-async function startRun() {
-  const goal = $("#goalInput").value.trim();
-  if (!goal) return notice("Please state a research goal first.");
-  if (!S.sel) return notice("Pick a dataset first: upload a CSV or choose a sample.");
-  const fd = new FormData();
-  fd.set("goal", goal); fd.set("profile", $("#profileSelect").value);
-  fd.set("review_decisions", $("#reviewChk").checked ? "true" : "false");
-  if ($("#targetSelect").value) fd.set("target", $("#targetSelect").value);
-  if (S.sel.benchmark) fd.set("benchmark", S.sel.benchmark); else fd.set("upload_id", S.sel.upload_id);
-  try {
-    const r = await api("/api/runs", { method: "POST", body: fd });
-    notice("");
-    await loadRuns();
-    selectRun(r.run_id);
-  } catch (e) { notice(e.message); }
-}
 function selectRun(key) {
   clearTimeout(S.timer);
   S.goalShown = false;
-  Object.assign(S, { runKey: key, status: null, results: null, events: [], seen: new Set(), cursor: "0.0", sig: "", filter: null, drawer: null, thr: null, curveIdx: 0, card: undefined, scored: null, review: null, reviewAns: {}, reviewErr: null });
+  Object.assign(S, { view: "run", simpleScore: false, runKey: key, status: null, results: null, events: [], seen: new Set(), cursor: "0.0", sig: "", filter: null, drawer: null, thr: null, curveIdx: 0, card: undefined, scored: null, review: null, reviewAns: {}, reviewErr: null });
   $("#review").innerHTML = "";
   render(); tick();
 }
@@ -203,8 +140,10 @@ async function tick() {
     for (const e of st.events) if (!S.seen.has(e.id)) { S.seen.add(e.id); S.events.push(e); }
     S.events.sort((a, b) => (a.ts || "").localeCompare(b.ts || ""));
     const sig = `${st.progress.done}|${st.state}|${st.team.map(t => t.status).join("")}`;
-    renderTeam(); renderLog(); renderRunBtn(); renderDrawer();
-    if (sig !== S.sig) { S.sig = sig; await loadResults(); }
+    renderTeam(); renderLog(); renderBusy(); renderDrawer();
+    // just after Run there is nothing saved yet: ask for results once a step has finished (or the run ended)
+    if (sig !== S.sig && (st.progress.done > 0 || st.done)) { S.sig = sig; await loadResults(); }
+    if (S.view === "run") { renderLayout(); renderFriendly(); }
     await renderReview();
     if (st.done) { loadRuns(); return; }
   } catch (e) { notice(e.message); return; }
@@ -215,9 +154,10 @@ async function loadResults() {
   try {
     const r = await api(`/api/runs/${key}/results`);
     if (key !== S.runKey) return;
-    S.results = r; renderPill(); renderKpis(); renderPanel(); renderBundle(); renderDrawer();
-    if (!S.goalShown) { S.goalShown = true; $("#goalInput").value = r.run.goal || ""; }
-  } catch (e) { notice(e.message); }
+    S.results = r;
+    if (S.view !== "run") return;
+    renderPill(); renderLayout(); renderKpis(); renderSimple(); renderPanel(); renderBundle(); renderDrawer();
+  } catch (e) { if (/no readable state/.test(e.message)) S.sig = ""; else notice(e.message); }
 }
 
 /* ---------- team + log ---------- */
@@ -258,12 +198,8 @@ function renderLog() {
   const st = S.status;
   $("#logTotals").innerHTML = st ? `<div><span>tokens </span>${int(st.tokens)}</div><div><span>cost </span>${usd(st.cost_usd, 4)}</div><div><span>requests </span>${int(st.requests)}</div>` : "";
 }
-function renderRunBtn() {
-  const running = S.status && !S.status.done;
-  const b = $("#runBtn");
-  b.disabled = !!running; b.innerHTML = running ? "Running…" : "&#9654; Run Agents";
-  $("#sendBtn").disabled = !!running;
-  $("#progress").classList.toggle("on", !!running);
+function renderBusy() {
+  $("#progress").classList.toggle("on", S.view === "run" && !!(S.status && !S.status.done));
 }
 function renderBundle() {
   const b = $("#bundleBtn"), ok = S.runKey && S.results && (S.results.pipeline || S.results.downloads["report.md"]);
@@ -309,17 +245,20 @@ function kpiCard(label, plainLabel, tip, valueHtml, lines, sub) {
 }
 function renderRunHead() {
   const r = S.results, el = $("#runhead");
-  if (!r) { el.innerHTML = ""; return; }
+  if (!r || S.view !== "run") { el.innerHTML = ""; return; }
   const run = r.run, st = S.status;
-  const cache = run.llm_cache === false
+  const mode = run.mode === "autopilot"
+    ? '<span class="chip info" title="A fixed recipe ran this analysis. No AI was used; every sentence is a template filled with tool results.">Autopilot — no AI reasoning</span>'
+    : `<span class="chip mute" title="Language-model agents made the decisions; every number comes from code.">AI agents · ${esc(run.profile || "—")}</span>`;
+  const cache = !S.full || run.mode === "autopilot" ? "" : run.llm_cache === false
     ? `<span class="chip good" title="Started from the dashboard without the LLM response cache, so every agent timing, token count and cost shown is real.">● fresh run · no LLM cache</span>`
     : run.llm_cache === true ? `<span class="chip mute" title="Some LLM answers may have come from the development cache, so timings can be shorter than a fresh run.">cached LLM responses</span>` : "";
-  el.innerHTML = `<span class="rh-meta">Run started ${esc(localWhen(run.created_at))} · profile ${esc(run.profile || "—")}${st ? ` · ${esc(st.state)}` : ""}</span>${cache}`;
+  el.innerHTML = `<span class="rh-goal" title="${esc(run.goal || "")}">“${esc(run.goal || "")}”</span><span class="rh-meta">${esc(localWhen(run.created_at))}${st && st.state !== "finished" ? ` · ${esc(st.state.replace(/_/g, " "))}` : ""}</span>${mode}${cache}<span class="spacer"></span><button class="btn small ${S.full ? "ghost" : "primary"}" data-full>${S.full ? "← Simple view" : "Show full analysis"}</button>`;
 }
 function renderGoalCheck() {
   const el = $("#goalcheck");
   const g = S.results && S.results.kpis.goal_check;
-  if (!g) { el.innerHTML = ""; return; }
+  if (!g || S.view !== "run") { el.innerHTML = ""; return; }
   const KIND = { met: "good", unmet: "bad", not_checked: "warn", not_applicable: "mute" };
   const ICO = { met: "✔", unmet: "✕", not_checked: "…", not_applicable: "–" };
   const state = g.targets.every(t => t.status === "met") ? "good" : g.targets.some(t => t.status === "unmet") ? "bad" : "warn";
@@ -333,6 +272,7 @@ function renderKpis() {
   const k = r.kpis, c = k.champion, l = k.leakage, f = k.features, cr = k.critic;
   const line = (lab, v) => `<div>${lab} <span class="num">${v}</span></div>`;
   const hib = c.higher_is_better !== false;
+  const noIdeas = r.run.mode === "autopilot" && !f.tested;
   el.innerHTML =
     kpiCard("Champion model", "The best predictor", r.tips.kpi_champion,
       `${c.family ? esc(title(c.family)) : DASH}${c.metric_label ? `<small>${esc(c.metric_label)}</small>` : ""}`,
@@ -344,9 +284,9 @@ function renderKpis() {
       l.blocked.length ? l.blocked.slice(0, 3).map(b => `<div><span class="col-tag">${esc(b.column)}</span> <span class="mini">${b.by === "policy" ? "policy" : "principal"}</span></div>`).join("") : (l.n_blocked === 0 ? "<div>No suspicious columns found</div>" : "<div>Waiting for the audit</div>"),
       l.overridden.length ? chip(`${l.overridden.length} overridden`, "warn") : l.n_blocked != null ? chip(l.n_blocked ? "leak prevented" : "all clear", l.n_blocked ? "warn" : "good") : "") +
     kpiCard("Feature Engineering", "New input ideas", r.tips.kpi_features,
-      f.tested == null ? DASH : `${int(f.kept)}<small>kept</small> <span style="color:var(--muted);font-size:15px;font-weight:500">/ ${int(f.rejected)} rejected</span>`,
-      (f.tested != null && f.kept === 0 ? "<div>No new idea beat the plain features</div>" : line("Gain over plain features", f.gain == null ? DASH : (hib ? "+" : "−") + fmt(Math.abs(f.gain), 4))) + line("Plain baseline CV", fmt(f.baseline_mean)),
-      f.tested == null ? "" : chip(f.kept_baseline ? "plain features kept" : "engineered features kept", f.kept_baseline ? "mute" : "good")) +
+      noIdeas ? "Plain columns" : f.tested == null ? DASH : `${int(f.kept)}<small>kept</small> <span style="color:var(--muted);font-size:15px;font-weight:500">/ ${int(f.rejected)} rejected</span>`,
+      noIdeas ? "<div>Autopilot uses your columns as they are; it invents no new inputs</div>" : (f.tested != null && f.kept === 0 ? "<div>No new idea beat the plain features</div>" : line("Gain over plain features", f.gain == null ? DASH : (hib ? "+" : "−") + fmt(Math.abs(f.gain), 4))) + line("Plain baseline CV", fmt(f.baseline_mean)),
+      f.tested == null || noIdeas ? "" : chip(f.kept_baseline ? "plain features kept" : "engineered features kept", f.kept_baseline ? "mute" : "good")) +
     kpiCard("Critic", "The reviewer", r.tips.kpi_critic,
       cr.total == null ? DASH : `${int(cr.passed)}<small>/ ${int(cr.total)} checks passed</small>`,
       line("Sign-off", cr.total == null ? DASH : cr.signoff ? "yes" : "no") + line("Brier score", fmt(cr.brier, 4)) + line("Calibration", cr.calibration ? esc(title(cr.calibration).toLowerCase()) : DASH),
@@ -358,7 +298,9 @@ function renderPanel() {
   const p = $("#panel");
   const r = S.results;
   document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === S.tab));
-  if (S.tab === "eval") return renderEval();
+  if (S.view === "eval") return renderEval();
+  if (S.view !== "run") return;
+  if (!S.full) { if (S.simpleScore && r) renderScore(r, $("#simpleScore")); return; }
   if (!r) { p.innerHTML = waiting("Loading…"); return; }
   ({ diag: renderDiag, audit: renderAudit, models: renderModels, code: renderCode, report: renderReport, score: renderScore }[S.tab] || renderDiag)(r, p);
 }
@@ -393,7 +335,7 @@ async function renderReview() {
   el.innerHTML = `<div class="card review-card">
     <div class="rv-head"><div><h4>Review the decisions before any model is trained</h4>
       <div class="mini">The run is paused after the Principal's review (target <span class="mono">${esc(rv.target || "—")}</span>). It is saved on disk, so you can come back later, even after a restart. Approve each decision or override it; overriding a policy (leakage) exclusion needs a reason and is shown in red in the report.</div></div>
-      <span class="spacer"></span>${chip(`${rv.items.length} decisions · ${n_over} overridden`, n_over ? "warn" : "good")}</div>
+      <span class="spacer"></span>${chip(`${rv.items.length} decision${rv.items.length === 1 ? "" : "s"} · ${n_over} overridden`, n_over ? "warn" : "good")}</div>
     ${S.reviewErr ? `<ul class="problems">${S.reviewErr.map(p => `<li>${esc(p)}</li>`).join("")}</ul>` : ""}
     <div class="tscroll"><table class="t rv-table"><tr><th>Kind</th><th>Column</th><th>Why (as recorded)</th><th>Your call</th></tr>${rv.items.map(row).join("")}</table></div>
     <div class="rv-foot"><span class="mini">Excluded now: ${rv.excluded_now.length ? rv.excluded_now.map(c => `<span class="col-tag">${esc(c)}</span>`).join(" ") : "none"}</span><span class="spacer"></span>
@@ -422,7 +364,7 @@ async function renderScore(r, p) {
     p.innerHTML = waiting("Loading the saved model…");
     S.cardKey = key; S.cardDone = done;
     try { S.card = await api(`/api/runs/${key}/model`); } catch { S.card = null; }
-    if (key !== S.runKey || S.tab !== "score") return;
+    if (key !== S.runKey || (S.full && S.tab !== "score")) return;
   }
   const c = S.card;
   if (!c) { p.innerHTML = waiting("No saved model yet. The model is saved right after the final evaluation; runs from before Phase 6 have none."); return; }
@@ -624,13 +566,14 @@ function renderReport(r, p) {
 
 async function renderEval() {
   const p = $("#panel");
+  if (S.avp === undefined) { try { S.avp = await api("/api/evals/autopilot-vs-agents"); } catch { S.avp = null; } }
   if (!S.evals) { p.innerHTML = waiting("Loading evaluations…"); try { S.evals = await api("/api/evals"); } catch (e) { p.innerHTML = waiting(e.message); return; } }
   const withCard = S.evals.filter(e => e.has_scorecard);
-  if (!withCard.length) { p.innerHTML = waiting("No evaluation scorecards found. Run scripts/run_evals.py to create one."); return; }
+  if (!withCard.length) { p.innerHTML = autopilotCompare() + waiting("No evaluation scorecards found. Run scripts/run_evals.py to create one."); return; }
   if (!S.evalId) S.evalId = (withCard.find(e => e.eval_id === "phase4b") || withCard[withCard.length - 1]).eval_id;
   if (!S.evalData || S.evalData.eval_id !== S.evalId) { try { S.evalData = await api(`/api/evals/${S.evalId}`); } catch (e) { p.innerHTML = waiting(e.message); return; } }
   if (S.compare === null) { const a = withCard.find(e => e.eval_id === "phase4"), b = withCard.find(e => e.eval_id === "phase4b"); S.compare = a && b ? await api("/api/evals/compare?a=phase4&b=phase4b").catch(() => false) : false; }
-  if (S.tab !== "eval") return;
+  if (S.view !== "eval") return;
   const sc = S.evalData;
   const profs = Object.entries(sc.profiles || {});
   const keys = [["n_runs", "Runs", int], ["detection_recall", "Problems detected", pct], ["leaks_excluded_rate", "Leaks excluded", pct], ["decision_accuracy", "Decisions correct", pct], ["verify_pass_rate", "Numbers verified", pct], ["signoff_rate", "Critic sign-off", pct], ["within_noise_rate", "Held-out within noise", pct], ["tool_error_rate", "Tool error rate", pct], ["cost_usd_per_run", "Cost / run", v => usd(v, 4)], ["seconds_per_run", "Seconds / run", v => fmt(v, 0)]];
@@ -642,6 +585,7 @@ async function renderEval() {
   const cmpFmt = (u, v) => (v == null ? "—" : u === "pct" ? pct(v) : u === "usd" ? usd(v, 4) : u === "sec" ? fmt(v, 0) : int(v));
   const compare = cmp ? `<table class="t"><tr><th>Metric</th><th class="r">phase4 <span class="mini">(${int(cmp.a.n_runs)} runs)</span></th><th class="r">phase4b <span class="mini">(${int(cmp.b.n_runs)} runs)</span></th><th></th></tr>${cmp.rows.map(x => `<tr><td>${esc(x.label)}</td><td class="r num">${cmpFmt(x.unit, x.a)}</td><td class="r num">${cmpFmt(x.unit, x.b)}</td><td>${x.better ? chip(x.better === "b" ? "phase4b better" : "phase4 better", x.better === "b" ? "good" : "warn") : ""}</td></tr>`).join("")}</table><div class="mini" style="margin-top:6px">Profile: ${esc(cmp.profile)}. Different run counts, so compare rates, not totals.</div>` : "";
   p.innerHTML = `<div style="display:flex;align-items:center;gap:12px;margin-bottom:14px"><span class="mini">Evaluation</span><select class="select" id="evalSel">${withCard.map(e => `<option value="${esc(e.eval_id)}" ${e.eval_id === S.evalId ? "selected" : ""}>${esc(e.eval_id)} · ${int(e.n_runs)} runs · ${usd(e.total_cost_usd, 2)}</option>`).join("")}</select><span class="mini">generated ${esc((sc.generated || "").slice(0, 16).replace("T", " "))}</span></div>
+    ${autopilotCompare()}
     <div class="grid2">
       ${gcard("Scorecard headline", "A one-glance summary of how the agent team did across the benchmark datasets, which have planted problems with known answers.", `<div class="k-lines" style="gap:6px">${((sc.headline || {}).lines || []).map(l => `<div>• ${esc(l)}</div>`).join("")}</div>`, { plain: "How well did the team do?", cls: "span2" })}
       ${gcard("Per-profile results", "Each column is one model setup (which LLM runs the agents).", table, { plain: "Results by setup" })}
@@ -652,28 +596,56 @@ async function renderEval() {
   $("#evalSel").onchange = e => { S.evalId = e.target.value; S.evalData = null; renderEval(); };
 }
 
-/* ---------- empty state + render ---------- */
-function renderEmpty() {
-  const el = $("#empty");
-  el.innerHTML = `<div class="hero"><h1>Turn a table into a trustworthy model, with a team of AI agents.</h1>
-    <p>Upload a dataset and say what you want to learn. A Principal agent coordinates five specialists that audit the data, block columns that give away the answer, build features, compare and tune models, explain them, and review the work. Every number comes from deterministic code, not from the language model.</p>
-    <div class="steps"><div class="step"><b><span class="n">1</span>Pick data</b>Upload a CSV or choose a sample below.</div><div class="step"><b><span class="n">2</span>State a goal</b>For example: predict which customers will churn.</div><div class="step"><b><span class="n">3</span>Press Run Agents</b>Watch the team work and read the results here.</div></div></div>
-    <div class="sec-title" style="margin:22px 2px 0">Pick a sample dataset to try it</div>
-    <div class="samples">${S.datasets.map(d => `<button class="card sample ${S.sel && S.sel.benchmark === d.name ? "sel" : ""}" data-bench="${esc(d.name)}"><h5>${esc(d.name)} ${chip(d.task_type, "info")}</h5><p>${esc(d.description)}</p><div class="mini mono">${int(d.n_rows)} rows · target ${esc(d.target)}</div></button>`).join("") || '<div class="mini">No built-in sample datasets found.</div>'}</div>`;
+/* ---------- which screen is showing ---------- */
+function renderLayout() {
+  const v = S.view, run = v === "run", full = run && S.full;
+  const running = run && !!(S.status && (!S.status.done || S.status.state === "awaiting_review"));  // paused is not finished
+  $("#welcome").classList.toggle("hidden", v !== "welcome");
+  $("#setup").classList.toggle("hidden", v !== "setup");
+  $("#dash").classList.toggle("hidden", !(run || v === "eval"));
+  $("#team").classList.toggle("hidden", !full);
+  $("#logWrap").classList.toggle("hidden", !(full || running));
+  for (const id of ["runhead", "kpis", "goalcheck", "review"]) $("#" + id).classList.toggle("hidden", !run);
+  const failed = run && S.status && S.status.state === "failed";
+  if (run && !full && (running || failed)) { $("#kpis").classList.add("hidden"); $("#goalcheck").classList.add("hidden"); }
+  $("#friendly").classList.toggle("hidden", !(run && !full));
+  $("#simple").classList.toggle("hidden", !(run && !full) || running || !!failed);
+  $("#tabs").classList.toggle("hidden", !full);
+  $("#panel").classList.toggle("hidden", !(full || v === "eval"));
+  $("#newBtn").classList.toggle("hidden", v === "welcome");
+  document.body.classList.toggle("full", full);
 }
 function render() {
-  const has = !!S.runKey;
-  $("#empty").classList.toggle("hidden", has);
-  $("#dash").classList.toggle("hidden", !has);
-  if (!has) renderEmpty();
-  renderPill(); renderTeam(); renderLog(); renderRunBtn(); renderKpis(); renderBundle(); renderPast(); renderDrawer();
-  if (has) renderPanel();
-  else $("#logBody").innerHTML = '<div class="ev"><span class="tx dim">Events appear here as the agents work.</span></div>';
+  renderLayout(); renderPill(); renderBusy(); renderPast();
+  if (S.view === "welcome") return renderWelcome();
+  if (S.view === "setup") return renderSetup();
+  if (S.view === "eval") return renderPanel();
+  renderTeam(); renderLog(); renderKpis(); renderFriendly(); renderSimple(); renderBundle(); renderDrawer(); renderPanel();
+}
+/* leave the current run (polling stops; the run itself keeps going on the server) */
+function leaveRun(view) {
+  clearTimeout(S.timer);
+  Object.assign(S, { view, runKey: null, status: null, results: null, events: [], seen: new Set(), filter: null, drawer: null, review: null });
+  $("#review").innerHTML = ""; $("#panel").innerHTML = ""; $("#simple").innerHTML = "";
+  renderDrawer();
+}
+function goHome() { leaveRun("welcome"); S.flow = null; S.samplesOpen = false; notice(""); history.replaceState(null, "", location.pathname); loadRuns(); render(); }
+function openEval() { leaveRun("eval"); notice(""); render(); }
+function setFull(on) {
+  S.full = on; S.simpleScore = false;
+  try { localStorage.setItem("full", on ? "1" : "0"); } catch { /* private mode */ }
+  $("#panel").innerHTML = ""; $("#simple").innerHTML = "";
+  render();
+  if (S.view === "run") renderReview();
+  window.dispatchEvent(new Event("resize"));
 }
 
 /* ---------- wiring ---------- */
 document.addEventListener("click", e => {
   const t = e.target;
+  if (!t.isConnected) return;  // the screen was redrawn by this same click
+  if (flowClick(t)) return;
+  if (t.closest("[data-full]")) { setFull(!S.full); return; }
   const ag = t.closest("[data-agent]");
   if (ag) { const id = ag.dataset.agent; if (S.filter === id) { S.filter = null; S.drawer = null; } else { S.filter = id; S.drawer = id; } renderTeam(); renderLog(); renderDrawer(); return; }
   if (t.closest("[data-close]")) { S.drawer = null; renderDrawer(); return; }
@@ -682,8 +654,6 @@ document.addEventListener("click", e => {
   if (tab) { S.tab = tab.dataset.tab; renderPanel(); return; }
   const cv = t.closest("[data-curve]");
   if (cv) { S.curveIdx = +cv.dataset.curve; renderPanel(); return; }
-  const bn = t.closest("[data-bench]");
-  if (bn) { pickBenchmark(bn.dataset.bench); return; }
   if (t.closest("#thrReset")) { S.thr = null; renderPanel(); return; }
   const rvb = t.closest("[data-rv]");
   if (rvb) { const id = rvb.dataset.rv; S.reviewAns[id] = { action: rvb.dataset.act, reason: (S.reviewAns[id] || {}).reason || "" }; S.reviewErr = null; renderReview(); return; }
@@ -706,12 +676,8 @@ document.addEventListener("focusin", e => { const i = e.target.closest(".ibtn");
 document.addEventListener("focusout", () => tip.classList.add("hidden"));
 
 $("#plainToggle").onchange = e => { S.plain = e.target.checked; document.body.classList.toggle("plain", S.plain); try { localStorage.setItem("plain", S.plain ? "1" : "0"); } catch { /* ignore */ } render(); };
-$("#uploadBtn").onclick = () => $("#fileInput").click();
+$("#homeBtn").onclick = goHome; $("#newBtn").onclick = goHome; $("#evalBtn").onclick = openEval;
 $("#fileInput").onchange = e => { onUpload(e.target.files[0]); e.target.value = ""; };
-$("#runBtn").onclick = startRun; $("#sendBtn").onclick = startRun;
-$("#goalInput").addEventListener("keydown", e => { if (e.key === "Enter") startRun(); });
-$("#profileSelect").onchange = profileHint;
-$("#targetSelect").onchange = renderPill;
 function setLog(open) {
   $("#logWrap").classList.toggle("collapsed", !open);
   document.body.classList.toggle("log-open", open);
@@ -728,7 +694,7 @@ $("#pastMenu").addEventListener("click", e => {
   if (!it) return;
   togglePast(false);
   const v = it.dataset.run;
-  if (v === "__new") { clearTimeout(S.timer); Object.assign(S, { runKey: null, status: null, results: null, events: [], seen: new Set(), filter: null, drawer: null }); render(); } else selectRun(v);
+  if (v === "__new") goHome(); else selectRun(v);
 });
 $("#pastMenu").addEventListener("input", e => { if (e.target.id === "pastSearch") { S.pastQ = e.target.value; renderPast(); } });
 document.addEventListener("click", e => { if (!e.target.closest(".past")) togglePast(false); });
@@ -736,17 +702,22 @@ document.addEventListener("keydown", e => { if (e.key === "Escape") togglePast(f
 window.addEventListener("resize", () => { document.querySelectorAll(".chart").forEach(el => { try { Plotly.Plots.resize(el); } catch { /* ignore */ } }); });
 
 (async function init() {
-  try { S.plain = localStorage.getItem("plain") === "1"; } catch { /* ignore */ }
-  $("#plainToggle").checked = S.plain; document.body.classList.toggle("plain", S.plain);
-  try { [S.datasets, S.profiles] = await Promise.all([api("/api/datasets"), api("/api/profiles")]); } catch (e) { notice("Could not reach the API: " + e.message); }
-  renderProfiles();
-  await loadRuns();
-  // deep link: #run=<api id>&tab=models&plain=1&agent=guard&new=1
+  // plain English is ON until someone turns it off; the simple view is the default
+  try { S.plain = localStorage.getItem("plain") !== "0"; S.full = localStorage.getItem("full") === "1"; } catch { S.plain = true; }
+  // deep link: #run=<api id>&full=1&tab=models&plain=1&agent=guard&view=eval&log=1
   const hp = new URLSearchParams(location.hash.slice(1));
   if (hp.get("tab")) S.tab = hp.get("tab");
-  if (hp.get("plain") === "1") { S.plain = true; $("#plainToggle").checked = true; document.body.classList.add("plain"); }
+  if (hp.get("full")) S.full = hp.get("full") === "1";
+  if (hp.get("agent")) S.full = true;
+  if (hp.get("plain")) S.plain = hp.get("plain") === "1";
+  $("#plainToggle").checked = S.plain; document.body.classList.toggle("plain", S.plain);
+  initDrop();
   setLog(hp.get("log") === "1");  // the event log starts collapsed to a one-line bar
-  const want = hp.get("run");
-  const start = hp.get("new") ? null : want || S.active || (S.runs.find(r => r.state === "finished" && r.source === "runs") || {}).api_id;
-  if (start) { selectRun(start); if (hp.get("agent")) { S.filter = S.drawer = hp.get("agent"); } } else render();
+  render();  // the welcome screen: no run is ever opened unless the address names one
+  try { [S.datasets, S.profiles] = await Promise.all([api("/api/datasets"), api("/api/profiles")]); } catch (e) { notice("Could not reach the API: " + e.message); }
+  await loadRuns();
+  if (hp.get("run")) { selectRun(hp.get("run")); if (hp.get("agent")) { S.filter = S.drawer = hp.get("agent"); } }
+  else if (hp.get("view") === "eval" || hp.get("tab") === "eval") openEval();
+  else if (hp.get("sample")) pickBenchmark(hp.get("sample"));
+  else if (S.view === "welcome") { if (hp.get("samples") === "1") S.samplesOpen = true; render(); }  // do not close a picker already opened
 })();

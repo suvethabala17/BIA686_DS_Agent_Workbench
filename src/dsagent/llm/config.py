@@ -38,6 +38,11 @@ class ProfileConfig(BaseModel):
     def spec_for(self, role: str) -> ModelSpec:
         return self.roles.get(role, self.default)
 
+    @property
+    def is_offline_recipe(self) -> bool:
+        """``provider: none``: the autopilot profile. There is no model; nothing is ever sent anywhere."""
+        return self.provider == "none"
+
 
 class ProviderConfig(BaseModel):
     api_key_env: str | None = None
@@ -71,6 +76,9 @@ class LLMConfig(BaseModel):
 
     def profile_chain(self, role: str) -> list[str]:
         """Profiles to try for ``role``, in order: its assigned profile, then the fallback order."""
+        active = self.profiles.get(self.active_profile)
+        if active is not None and active.is_offline_recipe:
+            return [self.active_profile]  # no model, so no fallback to one either
         first = self.agent_profiles.get(role, self.active_profile)
         chain = [first] + [p for p in self.fallback_order if p != first]
         return [p for p in chain if p in self.profiles]

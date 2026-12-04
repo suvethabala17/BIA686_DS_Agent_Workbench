@@ -258,6 +258,7 @@ class RunState(_Model):
     artifacts: list[Artifact] = Field(default_factory=list)
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)
     decisions: list[Decision] = Field(default_factory=list)
+    mode: Literal["agents", "autopilot"] = "agents"  # autopilot: a fixed recipe, no LLM, template prose
     auto_approve: bool = True  # Principal decisions take effect immediately (False: they wait for approval)
     review_decisions: bool = False  # pause after the Principal's review for a person to approve / override
     human_review: HumanReview | None = None
