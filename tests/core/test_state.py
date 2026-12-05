@@ -75,6 +75,7 @@ def test_step_kinds_match_architecture():
         "profile",
         "quality",
         "features",
+        "cluster",
         "modeling",
         "tuning",
         "explain",

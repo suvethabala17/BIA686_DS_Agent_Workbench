@@ -36,6 +36,7 @@ from langgraph.types import Command, interrupt
 
 from dsagent.agents.auditor import run_audit_step
 from dsagent.agents.autopilot import AutopilotRuntime
+from dsagent.agents.clustering import run_cluster_step, run_segment_step
 from dsagent.agents.common import call_tool, drop_findings_by
 from dsagent.agents.critic import CRITIC_SPEC, failed_critical, run_critique_step
 from dsagent.agents.explainer import run_explain_step
@@ -71,6 +72,7 @@ from dsagent.core.plan import (
 from dsagent.core.refs import RefError, RefResolver
 from dsagent.core.review import apply_review, needs_review, review_payload
 from dsagent.core.run import set_target_and_split, start_run
+from dsagent.core.splitting import save_unsplit
 from dsagent.core.state import (
     HumanReview,
     PlanStep,
@@ -113,6 +115,7 @@ NODE_FOR_KIND: dict[StepKind, str] = {
     StepKind.profile: "data_auditor",
     StepKind.quality: "data_auditor",
     StepKind.features: "feature_engineer",
+    StepKind.cluster: "model_builder",
     StepKind.modeling: "model_builder",
     StepKind.tuning: "model_builder",
     StepKind.explain: "explainer",
@@ -168,7 +171,7 @@ def route(state: RunState, implemented: Collection[str] = IMPLEMENTED_AGENTS) ->
         return "stop"
     if state.plan is None:
         return "principal_plan"
-    if state.plan.questions and state.dataset.target is None:
+    if state.plan.questions and state.dataset.target is None and not state.is_clustering:
         return "stop"  # blocked on the user: the target is still unknown
     if pending_reviews(state):
         return "principal_review"
@@ -191,7 +194,7 @@ def describe_stop(state: RunState, implemented: Collection[str] = IMPLEMENTED_AG
         return why
     if state.plan is None:
         return "no plan"
-    if state.plan.questions and state.dataset.target is None:
+    if state.plan.questions and state.dataset.target is None and not state.is_clustering:
         return "needs user input: " + " | ".join(state.plan.questions)
     if needs_review(state):
         return "awaiting human review of the decisions"
@@ -226,8 +229,9 @@ class RunDeps:
     _pre: ToolContext | None = None
 
     def ctx_for(self, state: RunState, agent: str) -> ToolContext:
-        """Train-split context once a split exists; before that a schema-level pre-split context."""
-        if state.dataset.split is not None:
+        """Train-split context once a split exists (clustering: the saved frame, there is no split); before
+        that a schema-level pre-split context."""
+        if state.dataset.split is not None or state.dataset.unsplit_sha256 is not None:
             if self._train is None:
                 self._train = ToolContext.from_run(state, self.runs_root, agent=agent)
             self._train.agent = agent
@@ -256,6 +260,12 @@ class RunDeps:
             for ctx in (self._train, self._pre):
                 if ctx is not None:
                     ctx.state = state
+
+    def finish_unsplit(self, state: RunState) -> None:
+        """Clustering: no target, so no held-out split; every loaded row is development data."""
+        assert self.raw_df is not None
+        save_unsplit(state, self.raw_df, runs_root=self.runs_root)
+        self.raw_df, self._pre = None, None
 
     def finish_split(self, state: RunState, target: str) -> None:
         assert self.raw_df is not None
@@ -296,6 +306,8 @@ def apply_reopen(state: RunState, kind: StepKind, reason: str) -> list[PlanStep]
         s.status = "reopened" if s.id == target.id else "pending"
         s.attempts = 0
     drop_findings_by(state, {STEP_OWNER[s.kind] for s in affected})
+    if any(s.kind in (StepKind.cluster, StepKind.explain) for s in affected):
+        state.segments = []
     state.critic_signoff = False
     state.reopens.append(
         Reopen(step_id=target.id, kind=kind, reason=reason, tool_call_index=len(state.tool_calls))
@@ -353,7 +365,9 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
 
     # ---- intake: split (when the target is known) and a tool-made dataset summary ----
     def intake(state: RunState) -> None:
-        if state.goal.target:
+        if state.is_clustering:
+            deps.finish_unsplit(state)
+        elif state.goal.target:
             deps.finish_split(state, state.goal.target)
         ctx = deps.ctx_for(state, "intake")
         out = profile_dataset(ctx, ProfileDatasetInput(top_k=3))
@@ -366,7 +380,10 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
         if draft is None:
             state.stop_reason = f"planning failed ({res.stop_reason}): {res.error}"
             return
-        plan = draft_to_plan(draft)
+        plan = draft_to_plan(draft, clustering=state.is_clustering)
+        if state.is_clustering:
+            state.plan = plan
+            return
         target = state.goal.target or draft.target
         if state.goal.metric is None:
             state.goal.metric = draft.metric
@@ -472,16 +489,19 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
 
     # ---- model builder: modeling, then tuning ----
     def model_builder(state: RunState) -> None:
-        step = current_step(state, {StepKind.modeling, StepKind.tuning})
+        step = current_step(state, {StepKind.cluster, StepKind.modeling, StepKind.tuning})
         ctx = deps.ctx_for(state, MODEL_BUILDER)
-        runner = run_modeling_step if step.kind == StepKind.modeling else run_tuning_step
+        runner = {StepKind.cluster: run_cluster_step, StepKind.modeling: run_modeling_step}.get(
+            step.kind, run_tuning_step
+        )
         attempt(state, step, MODEL_BUILDER, lambda: runner(deps.runtime, state, step, ctx))
 
     # ---- explainer ----
     def explainer(state: RunState) -> None:
         step = current_step(state, {StepKind.explain})
         ctx = deps.ctx_for(state, EXPLAINER)
-        attempt(state, step, EXPLAINER, lambda: run_explain_step(deps.runtime, state, step, ctx))
+        runner = run_segment_step if state.is_clustering else run_explain_step
+        attempt(state, step, EXPLAINER, lambda: runner(deps.runtime, state, step, ctx))
 
     # ---- critic: checklists, then the verdict (sign off | reopen one step | block) ----
     def critic(state: RunState) -> None:
@@ -613,9 +633,7 @@ def checkpoint_serde():
     allowed = [
         (st.__name__, name)
         for name, obj in vars(st).items()
-        if inspect.isclass(obj)
-        and obj.__module__ == st.__name__
-        and issubclass(obj, (BaseModel, enum.Enum))
+        if inspect.isclass(obj) and obj.__module__ == st.__name__ and issubclass(obj, (BaseModel, enum.Enum))
     ]
     return JsonPlusSerializer(allowed_msgpack_modules=allowed)
 
@@ -694,6 +712,7 @@ def run_agents(
     implemented: Collection[str] = IMPLEMENTED_AGENTS,
     enable_cache: bool | None = None,
     review_decisions: bool = False,
+    task: str | None = None,
 ) -> RunResult:
     """Load the data, then run the graph. ``llm`` lets tests inject an adapter around a scripted
     completion. ``review_decisions=True`` pauses after the Principal's review until a person answers
@@ -710,13 +729,16 @@ def run_agents(
         limits=limits,
         run_id=run_id,
         auto_approve=auto_approve,
+        task=task,
     )
     state.review_decisions = review_decisions
     llm = llm or make_llm(profile, run_id=state.run_id, enable_cache=enable_cache)
     if is_autopilot(llm):
         state.mode = "autopilot"
     tracer = Tracer(RunPaths.for_run(state.run_id, runs_root).trace_jsonl)
-    deps = RunDeps(llm=llm, tracer=tracer, runtime=_runtime(llm, state, tracer), runs_root=runs_root, raw_df=df)
+    deps = RunDeps(
+        llm=llm, tracer=tracer, runtime=_runtime(llm, state, tracer), runs_root=runs_root, raw_df=df
+    )
     if not review_decisions:  # the plain path: no checkpointer at all
         out = build_graph(deps, implemented).invoke({"run": state}, _graph_config(state))
         return _finish(out, llm, tracer, runs_root, t0)

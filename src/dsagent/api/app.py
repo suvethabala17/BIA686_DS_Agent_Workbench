@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -65,6 +66,8 @@ def _fail(exc: ServiceError) -> HTTPException:
     low = msg.lower()
     if "unknown run" in low or "no scorecard" in low or "has no readable state" in low:
         return HTTPException(404, msg)
+    if "unknown chat session" in low:
+        return HTTPException(404, msg)
     if "in progress" in low:
         return HTTPException(409, msg)
     return HTTPException(400, msg)
@@ -84,9 +87,11 @@ def create_app(
     start_kwargs: Callable[[], dict[str, Any]] | None = None,
     web_dir: str | Path | None = None,
     review_kwargs: Callable[[], dict[str, Any]] | None = None,
+    chat_kwargs: Callable[[], dict[str, Any]] | None = None,
 ) -> FastAPI:
     """Build the app. ``start_kwargs`` (tests) returns extra keyword arguments for ``service.start_run`` such as a
-    fake ``llm`` and small ``limits``; ``review_kwargs`` the same for ``service.submit_review`` (a fake ``llm``)."""
+    fake ``llm`` and small ``limits``; ``review_kwargs`` the same for ``service.submit_review`` (a fake ``llm``)
+    and ``chat_kwargs`` for ``service.send_chat``."""
     app = FastAPI(title="DS Agent Workbench API", version="0.1.0")
     max_mb = load_limits().data.max_upload_mb
 
@@ -146,6 +151,7 @@ def create_app(
         info["upload_id"] = None if bench else path.name
         if bench:
             info["benchmark"] = bench.name
+            info["task"] = bench.task_type
             info["suggested_target"] = bench.target
             info["suggested_goal"] = bench.suggested_goal
             info["time_column"] = bench.time_column
@@ -156,6 +162,7 @@ def create_app(
     async def create_run(
         goal: str = Form(...),
         target: str | None = Form(None),
+        task: str | None = Form(None),  # "clustering": no target, group the rows
         profile: str = Form("claude_dev"),
         metric: str | None = Form(None),
         time_column: str | None = Form(None),
@@ -171,10 +178,12 @@ def create_app(
         # runs started from the dashboard are FRESH: no LLM response cache, so agent timings and costs are real
         # (tests and evals pass their own settings)
         extra = {"enable_cache": False, **(start_kwargs() if start_kwargs else {})}
+        clustering = task == "clustering" or bool(bench and bench.task_type == "clustering" and not target)
         run_id = service.start_run(
             path,
             goal,
-            target=(target or None) or (bench.target if bench else None),
+            target=None if clustering else (target or None) or (bench.target if bench else None),
+            task="clustering" if clustering else None,
             profile=profile,
             time_column=(time_column or None) or (bench.time_column if bench else None),
             metric=metric or None,
@@ -182,6 +191,51 @@ def create_app(
             **extra,
         )
         return _ok({"run_id": _api_id(run_id), "run_key": run_id}, 201)
+
+    # ---- chat (Phase 9) ----
+    @app.get("/api/chat")
+    def chat_get(
+        run_id: str | None = None, session: str | None = None, profile: str | None = None
+    ) -> Response:
+        view = service.chat_view(run_id=_key(run_id) if run_id else None, session=session, profile=profile)
+        view["run_id"] = run_id
+        return _ok(view)
+
+    @app.post("/api/chat")
+    async def chat_post(
+        message: str = Form(...),
+        profile: str | None = Form(None),
+        run_id: str | None = Form(None),
+        session: str | None = Form(None),
+        benchmark: str | None = Form(None),
+        upload_id: str | None = Form(None),
+        file: UploadFile | None = File(None),
+        review_decisions: bool = Form(False),
+    ) -> Response:
+        path = bench = None
+        if not run_id and (benchmark or upload_id or (file is not None and file.filename)):
+            path, bench = await _resolve_data(file, benchmark, upload_id)
+        kwargs = chat_kwargs() if chat_kwargs else {}
+        # a reply waits on the language model: keep the event loop (status polling) free meanwhile
+        res = await run_in_threadpool(
+            lambda: service.send_chat(
+                message,
+                profile=profile or None,
+                run_id=_key(run_id) if run_id else None,
+                session=session or None,
+                data_path=path,
+                time_column=bench.time_column if bench else None,
+                review_decisions=review_decisions,
+                **kwargs,
+            )
+        )
+        res["run_id"] = run_id
+        res["upload_id"] = path.name if path is not None and bench is None else None
+        if res["started_run"]:
+            res["started_run"] = _api_id(res["started_run"])
+        for a in res["message"]["actions"]:
+            a["api_id"] = _api_id(a["run_id"])
+        return _ok(res)
 
     # ---- human review of the decisions (Phase 6) ----
     @app.get("/api/runs/{run_id}/review")

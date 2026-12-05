@@ -110,12 +110,14 @@ class RunRecord(_M):
 
 # ---- planning --------------------
 def parse_datasets(arg: str, manifest: Manifest) -> list[str]:
+    """The prediction benchmarks. Clustering ones are scored separately (``scripts/run_cluster_evals.py``)."""
+    known = [d.name for d in manifest.prediction()]
     if arg.strip().lower() == "all":
-        return [d.name for d in manifest.datasets]
+        return known
     names = [x.strip() for x in arg.split(",") if x.strip()]
-    unknown = [n for n in names if n not in {d.name for d in manifest.datasets}]
+    unknown = [n for n in names if n not in known]
     if unknown:
-        raise ValueError(f"unknown dataset(s) {unknown}; known: {[d.name for d in manifest.datasets]}")
+        raise ValueError(f"unknown prediction dataset(s) {unknown}; known: {known}")
     return names
 
 

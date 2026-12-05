@@ -33,6 +33,26 @@ _UPPER = re.compile(
 )
 
 
+_SEGMENT = re.compile(
+    r"\b(?:segment(?:s|ed|ation|ing)?|cluster(?:s|ed|ing)?|personas?)\b|"
+    r"\bgroup(?:ing)?\s+(?:(?:my|the|our|these|all|similar)\s+)?(?:\w+\s+){0,2}?(?:into|by\s+similarity|together)\b|"
+    r"\b(?:find|discover|identify)\s+(?:natural\s+|distinct\s+|similar\s+)?(?:\w+\s+)?groups?\b|"
+    r"\b(?:types|kinds)\s+of\s+(?:customers?|users?|clients?|patients?|products?)\b",
+    re.IGNORECASE,
+)
+_PREDICT = re.compile(
+    r"\b(?:predict\w*|forecast\w*|estimat\w*|classif\w*|which\s+\w+\s+will)\b", re.IGNORECASE
+)
+
+
+def wants_clustering(text: str | None) -> bool:
+    """True when the goal asks for groups / segments and not for a prediction. Deterministic (no LLM); only
+    consulted when the user named no target."""
+    if not text:
+        return False
+    return bool(_SEGMENT.search(text)) and not _PREDICT.search(text)
+
+
 def _metric(kind: str) -> str:
     k = re.sub(r"[\s-]+", " ", kind.lower())
     if k in ("recall", "sensitivity", "true positive rate", "tpr", "hit rate"):

@@ -25,6 +25,7 @@ from dsagent.core.context import ToolContext
 from dsagent.core.plan import DATA_AUDITOR
 from dsagent.core.refs import RefError, RefResolver, find_bare_numbers
 from dsagent.core.state import EvidenceRef, Finding, PlanStep, RunState, Severity, StepKind
+from dsagent.tools.clustering import PREPROCESSING_TEXT
 
 logger = logging.getLogger("dsagent.agents.auditor")
 
@@ -182,6 +183,16 @@ BATTERY: dict[StepKind, tuple[str, ...]] = {
         "type_inconsistencies",
     ),
 }
+# clustering runs have no target: nothing that looks at one can run
+TARGET_TOOLS: frozenset[str] = frozenset(
+    {"target_distribution", "association_with_target", "single_feature_leakage_screen", "target_proxy_names",
+     "temporal_leakage_check"}
+)  # fmt: skip
+CLUSTERING_NOTE = (
+    "This is a CLUSTERING run: there is no target, so there is no leakage to look for. Report what would distort "
+    "the grouping: identifiers, constants, duplicates, heavy outliers, mixed types, columns mostly missing.\n"
+    f"{PREPROCESSING_TEXT}\n"
+)
 BATTERY_TASK = (
     "The system has already run the standard {kind} tools (results below, with their output ids). You need no "
     "tool calls: call submit_audit with at most four findings (one per distinct problem, each 1-2 short "
@@ -197,6 +208,8 @@ def run_battery(ctx: ToolContext, state: RunState, step: PlanStep) -> list:
     outs = []
     has_dt = any(c.semantic_type == "datetime" for c in state.dataset.columns)
     for name in BATTERY[step.kind]:
+        if state.is_clustering and name in TARGET_TOOLS:
+            continue
         if name == "temporal_leakage_check" and not has_dt:
             continue
         try:
@@ -232,10 +245,14 @@ def run_audit_step(
     )
     task = audit_task(state, step, dataset_summary)
     tools = STEP_TOOLS[step.kind]
+    if state.is_clustering:
+        tools = tuple(t for t in tools if t not in TARGET_TOOLS)
+        task = CLUSTERING_NOTE + task
     if battery:
         outs = run_battery(ctx, state, step)
         task = (
             f"STEP {step.kind.value}. Goal: {state.goal.text}. Dataset summary: {dataset_summary}\n"
+            + (CLUSTERING_NOTE if state.is_clustering else "")
             + BATTERY_TASK.format(kind=step.kind.value)
             + "\nResults:\n"
             + "\n".join(compact_result(o, max_chars=2400) for o in outs)

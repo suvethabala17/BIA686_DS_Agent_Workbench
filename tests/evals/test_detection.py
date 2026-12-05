@@ -13,7 +13,7 @@ from dsagent.evals.detection import BenchmarkResult, evaluate_benchmark
 @pytest.fixture(scope="module")
 def results(bench_dir, tmp_path_factory) -> dict[str, BenchmarkResult]:
     runs = tmp_path_factory.mktemp("runs")
-    return {s.name: evaluate_benchmark(s, bench_dir, runs) for s in load_manifest(bench_dir).datasets}
+    return {s.name: evaluate_benchmark(s, bench_dir, runs) for s in load_manifest(bench_dir).prediction()}
 
 
 def _names():

@@ -7,6 +7,8 @@ UI renders). ``association_with_target`` needs the train split; the others also 
 
 from __future__ import annotations
 
+from typing import Literal
+
 import numpy as np
 import polars as pl
 from pydantic import Field
@@ -308,7 +310,10 @@ def suggest_targets(ctx: ToolContext, inp: SuggestTargetsInput) -> SuggestTarget
 
 
 class ListMetricsInput(ToolInput):
-    task_type: TaskType = Field(description="binary, multiclass or regression.")
+    # prediction tasks only: a clustering run has no metric to choose
+    task_type: Literal["binary", "multiclass", "regression"] = Field(
+        description="binary, multiclass or regression."
+    )
 
 
 class MetricOption(Row):

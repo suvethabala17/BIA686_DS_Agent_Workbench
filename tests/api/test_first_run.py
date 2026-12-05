@@ -64,8 +64,10 @@ def test_inspect_gives_a_preview_and_example_goals(client, bench_dir):
     info = upload(client, "churn.csv", (bench_dir / "leaky_churn.csv").read_bytes()).json()
     assert info["problems"] == [] and 0 < len(info["preview"]) <= 8
     assert len(info["preview"][0]) == info["n_columns"]
-    assert len(info["example_goals"]) == 3
-    assert all(g["target"] == "churned" and "churned" in g["text"] for g in info["example_goals"])
+    *predict, segment = info["example_goals"]
+    assert len(predict) == 3
+    assert all(g["target"] == "churned" and "churned" in g["text"] for g in predict)
+    assert segment["task"] == "clustering" and segment["target"] is None
 
 
 @pytest.mark.parametrize(

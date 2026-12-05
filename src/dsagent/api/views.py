@@ -49,6 +49,16 @@ TEAM_PLAIN = {
     "final": "The held-out exam",
     "report": "Writes it up",
 }
+CLUSTERING_HIDDEN = ("features", "final")
+CLUSTERING_TEAM = {  # (label, role, plain role)
+    "guard": ("ID Guard", "Code policy: keeps IDs and constant columns out", "Keeps ID numbers out"),
+    "models": (
+        "Model Builder (clustering)",
+        "Chooses the number of groups and fits them",
+        "Finds the groups",
+    ),
+    "explain": ("Explainer", "Names each segment from its profile", "Names the groups"),
+}
 AGENT_TO_GROUP = {
     "principal": "principal",
     "data_auditor": "auditor",
@@ -100,7 +110,13 @@ def team_status(st: service.RunStatus, state: RunState | None) -> list[dict[str,
     has_policy = bool(state and any(d.agent == "policy" for d in state.decisions))
     warns = _warn_groups(state)
     out: list[dict[str, Any]] = []
+    clustering = state is not None and state.is_clustering
     for gid, label, role, stage_ids in TEAM:
+        if clustering and gid in CLUSTERING_HIDDEN:  # no target: no feature search and no held-out exam
+            continue
+        plain_role = TEAM_PLAIN[gid]
+        if clustering and gid in CLUSTERING_TEAM:
+            label, role, plain_role = CLUSTERING_TEAM[gid]
         subs = [sm[s] for s in stage_ids if s in sm]
         seconds = round(sum(s.seconds for s in subs), 1)
         badge: str | None = None
@@ -151,9 +167,9 @@ def team_status(st: service.RunStatus, state: RunState | None) -> list[dict[str,
         out.append(
             {
                 "id": gid,
-                "label": "Model Builder (+ tuning)" if gid == "models" else label,
+                "label": "Model Builder (+ tuning)" if gid == "models" and not clustering else label,
                 "role": role,
-                "plain": TEAM_PLAIN[gid],
+                "plain": plain_role,
                 "status": status,
                 "seconds": seconds,
                 "runs": max((s.runs for s in subs), default=0),
@@ -314,7 +330,9 @@ def status_view(run_key: str, cursor: str | None = None) -> dict[str, Any]:
     everything = events if not cursor or cursor == "0.0" else events_since(run_key, None, limit=10**6)[0]
     stats: dict[str, dict[str, Any]] = {}
     for ev in everything:  # per-agent totals of values the trace recorded (sums only; nothing is estimated)
-        g = stats.setdefault(ev["group"], {"llm_requests": 0, "tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0, "tools": {}})
+        g = stats.setdefault(
+            ev["group"], {"llm_requests": 0, "tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0, "tools": {}}
+        )
         if ev["kind"] == "llm":
             g["llm_requests"] += 1
             g["tokens_in"] += int(ev.get("tokens_in") or 0)
@@ -526,10 +544,14 @@ def build_dashboard(run_key: str) -> dict[str, Any]:
     # ---- diagnostics tab ----
     ex = d["explain"]
     latest: dict[tuple[Any, Any], dict[str, Any]] = {}
-    for c in d["tuning"]["curves"]:  # a retried tuning step re-runs its curves: show each one once (the latest)
+    for c in d["tuning"][
+        "curves"
+    ]:  # a retried tuning step re-runs its curves: show each one once (the latest)
         latest.pop((c.get("family"), c.get("param")), None)
         latest[(c.get("family"), c.get("param"))] = c
-    curves = [{**{k: v for k, v in c.items() if k != "figure"}, "tip": plain.curve_tip(c)} for c in latest.values()]
+    curves = [
+        {**{k: v for k, v in c.items() if k != "figure"}, "tip": plain.curve_tip(c)} for c in latest.values()
+    ]
     op = d["tuning"]["optuna"]
     crit_findings = [f for f in d["findings"] if f["agent"] == "critic"]
     failed = [k for c in checklists for k in c["checks"] if not k["passed"]]
@@ -540,7 +562,9 @@ def build_dashboard(run_key: str) -> dict[str, Any]:
     elif d["critic"]["signoff"]:
         verdict = "signed_off"
         headline = "The Critic signed off." + (
-            f" {len(failed)} advisory note{'s' if len(failed) != 1 else ''} remain." if failed else ""
+            (f" {len(failed)} advisory notes remain." if len(failed) != 1 else " 1 advisory note remains.")
+            if failed
+            else ""
         )
     else:
         verdict, headline = "pending", "The Critic has not reviewed the run yet."
@@ -713,7 +737,7 @@ def build_dashboard(run_key: str) -> dict[str, Any]:
     }
 
     # ---- code + report ----
-    pipe = pipeline_files(run_key)
+    pipe = None if state.is_clustering else pipeline_files(run_key)
     md = service.read_run_file(run_key, "report.md")
     tips = {
         "kpi_champion": kpis["champion"]["tip"],
@@ -746,6 +770,9 @@ def build_dashboard(run_key: str) -> dict[str, Any]:
         },
         "headline": h,
         "kpis": kpis,
+        "clustering": d["clustering"],
+        "whatif": d["whatif"],
+        "what_ifs": d["what_ifs"],
         # the simple view: what was left out and why, in everyday words
         "key_decisions": [
             {"column": b["column"], "by": b["by"], "reason": b["plain_reason"]} for b in blocked
@@ -755,7 +782,9 @@ def build_dashboard(run_key: str) -> dict[str, Any]:
         "models": models,
         "executive_summary": name_families(d["executive_summary"], task),
         "limitations": name_families(d["limitations"], task),
-        "next_steps": [name_families(s, task) for s in d["next_steps"]] if d["next_steps"] else d["next_steps"],
+        "next_steps": [name_families(s, task) for s in d["next_steps"]]
+        if d["next_steps"]
+        else d["next_steps"],
         "pipeline": pipe,
         "report": {
             # display names only (the downloadable report.md / report.html are the files as written)
@@ -845,6 +874,7 @@ def list_artifacts(run_key: str) -> list[dict[str, Any]]:
 # ======================================================================================================
 MIN_ROWS = 50  # below this, a held-out split plus 5-fold cross-validation means nothing
 MIN_CLASS_ROWS = 10
+SEGMENT_GOAL = "group the rows into segments and describe each one"
 PREVIEW_ROWS = 8
 
 
@@ -974,6 +1004,16 @@ def inspect_dataset(path: str | Path, goal_text: str | None = None) -> dict[str,
             "No column can be predicted: every column is an ID, free text, a date, empty or has a single value."
         )
     top = suggestions[0] if suggestions else None
+    examples = (
+        [{"text": g, "target": top["column"]} for g in _example_goals(top["column"], top["task_type"])]
+        if top
+        else []
+    )
+    if len(names) >= 2:  # no target: group the rows instead
+        examples.append({"text": SEGMENT_GOAL, "target": None, "task": "clustering"})
+    clustering_problems = [p for p in problems if "no rows of data" in p or "only " in p and " rows" in p]
+    if len(names) < 2:
+        clustering_problems.append("Grouping rows needs at least two columns.")
     return {
         "filename": p.name,
         "n_rows": n_rows,
@@ -982,12 +1022,9 @@ def inspect_dataset(path: str | Path, goal_text: str | None = None) -> dict[str,
         "preview": preview,
         "suggested_targets": suggestions,
         "unusable_targets": unusable,
-        "example_goals": (
-            [{"text": g, "target": top["column"]} for g in _example_goals(top["column"], top["task_type"])]
-            if top
-            else []
-        ),
+        "example_goals": examples,
         "problems": problems,
+        "clustering_problems": clustering_problems,
     }
 
 

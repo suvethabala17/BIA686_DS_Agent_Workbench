@@ -59,7 +59,8 @@ class ToolContext:
     def from_run(
         cls, state: RunState, runs_root: str | Path | None = None, agent: str | None = None
     ) -> ToolContext:
-        """Context over the TRAIN split of a run. Tool outputs are persisted under the run directory."""
+        """Context over the TRAIN split of a run (a clustering run has no split: all rows). Tool outputs are
+        persisted under the run directory."""
         ds = state.dataset
         return cls(
             df=load_train(state, runs_root),

@@ -29,6 +29,14 @@ import polars as pl
 from pydantic import BaseModel, ConfigDict, Field
 
 from dsagent.agents.auditor import evidence_problems, prose_problems
+from dsagent.agents.clustering import (
+    category_values,
+    cluster_facts,
+    cluster_fallback_summary,
+    cluster_narrative_task,
+    profile_of,
+    unapplied_treatment_problems,
+)
 from dsagent.agents.common import (
     THRESHOLD_RULE,
     THRESHOLD_SOURCE,
@@ -43,9 +51,10 @@ from dsagent.agents.runtime import AgentRuntime, AgentSpec, Submission, TurnResu
 from dsagent.core.context import ToolContext
 from dsagent.core.loading import infer_task_type
 from dsagent.core.metrics import get_metric
-from dsagent.core.plan import PRINCIPAL, STEP_OWNER, PlanError, validate_plan
+from dsagent.core.plan import CLUSTERING_CHAIN, PRINCIPAL, STEP_OWNER, PlanError, validate_plan
 from dsagent.core.refs import RefResolver
 from dsagent.core.state import Decision, EvidenceRef, GoalTarget, Plan, PlanStep, RunState, StepKind
+from dsagent.tools.clustering import PREPROCESSING_TEXT
 from dsagent.tools.critique import goal_target_status
 
 logger = logging.getLogger("dsagent.agents.principal")
@@ -116,7 +125,7 @@ class PlanDraft(BaseModel):
     notes: list[str] = Field(default_factory=list)
 
 
-def draft_to_plan(draft: PlanDraft) -> Plan:
+def draft_to_plan(draft: PlanDraft, *, clustering: bool = False) -> Plan:
     """Validated, repaired plan (raises PlanError). Agents are filled in from the closed ownership table.
 
     A prediction plan (anything from features onward) is completed with the closed tail: tuning, explain,
@@ -126,8 +135,24 @@ def draft_to_plan(draft: PlanDraft) -> Plan:
         for i, s in enumerate(draft.steps)
     ]
     notes = list(draft.notes)
+    allowed = set(CLUSTERING_CHAIN) if clustering else set(StepKind) - {StepKind.cluster}
+    for s in steps:
+        if s.kind not in allowed:
+            notes.append(
+                f"Dropped '{s.kind.value}': not part of a {'clustering' if clustering else 'prediction'} run."
+            )
+    steps = [s for s in steps if s.kind in allowed]
     kinds = {s.kind for s in steps}
-    if kinds & _PREDICTION_TRIGGERS:
+    if clustering:
+        for k in CLUSTERING_CHAIN:
+            if k not in kinds:
+                steps.append(
+                    PlanStep(
+                        id=f"c{len(steps) + 1}", kind=k, agent=STEP_OWNER[k], rationale="Added by the system."
+                    )
+                )
+                notes.append(f"Added '{k.value}': every clustering run includes it.")
+    elif kinds & _PREDICTION_TRIGGERS:
         for k in PREDICTION_CHAIN:
             if k not in kinds:
                 steps.append(
@@ -138,14 +163,21 @@ def draft_to_plan(draft: PlanDraft) -> Plan:
                 notes.append(
                     f"Added '{k.value}': every prediction run includes it (closed prediction chain)."
                 )
-    plan = Plan(steps=steps, questions=list(draft.questions), notes=notes)
-    return validate_plan(plan)
+    plan = Plan(steps=steps, questions=[] if clustering else list(draft.questions), notes=notes)
+    return validate_plan(plan, clustering=clustering)
 
 
 def make_plan_validator(state: RunState, df: pl.DataFrame):
     columns = df.columns
 
     def validate(draft: PlanDraft) -> list[str]:
+        if state.is_clustering:
+            problems = ["a clustering run has no target: leave target null"] if draft.target else []
+            try:
+                draft_to_plan(draft, clustering=True)
+            except PlanError as exc:
+                problems += exc.problems
+            return problems
         problems: list[str] = []
         target = state.goal.target or draft.target
         if state.goal.target is None and draft.target is not None and draft.target not in columns:
@@ -189,6 +221,13 @@ def plan_task(state: RunState, dataset_summary: str) -> str:
     view.pop("findings", None)
     view.pop("decisions", None)
     view.pop("plan", None)
+    if state.is_clustering:
+        return (
+            f"USER GOAL: {g.text}\nThis is a CLUSTERING run (no target): the aim is to find groups of similar rows. "
+            "Leave target and metric null and ask no questions. Plan the steps profile, quality, cluster, explain, "
+            f"critique, report.\nDataset summary: {dataset_summary}\n"
+            f"Run state: {json.dumps(view, separators=(',', ':'), default=str)}\nTask: produce the plan with submit_plan."
+        )
     return (
         f"USER GOAL: {g.text}\nUser-specified: {json.dumps(given)}\nDataset summary: {dataset_summary}\n"
         f"Run state: {json.dumps(view, separators=(',', ':'), default=str)}\n"
@@ -213,7 +252,7 @@ def plan_run(
         task=plan_task(state, dataset_summary),
         ctx=ctx,
         submission=submission,
-        tools=PLAN_TOOLS,
+        tools=() if state.is_clustering else PLAN_TOOLS,
     )
     return res, (res.submitted if res.ok else None)
 
@@ -271,6 +310,8 @@ def make_review_validator(state: RunState, resolver: RefResolver):
                     if len(d.rationale.strip()) < 40:
                         problems.append(f"{tag}: override_keep needs a real rationale (why keep it?)")
             problems += prose_problems(d.rationale, f"{tag} rationale", resolver, columns)
+            if state.is_clustering:
+                problems += unapplied_treatment_problems(d.rationale, f"{tag} rationale")
             problems += evidence_problems(d.evidence, resolver, tag)
             bad = [x for x in d.finding_ids if x not in finding_ids]
             if bad:
@@ -314,7 +355,13 @@ def review_task(state: RunState, resolver: RefResolver) -> str:
     )
     return (
         f"Review the Data Auditor's findings for the goal: {state.goal.text}\n"
-        f"Target: {d.target} ({d.task_type}). Auto-approve decisions: {state.auto_approve}.\n"
+        + (
+            "No target: this is a clustering run; exclude columns that should not define similarity. "
+            f"{PREPROCESSING_TEXT} Never write a decision that relies on any other treatment. "
+            if state.is_clustering
+            else f"Target: {d.target} ({d.task_type}). "
+        )
+        + f"Auto-approve decisions: {state.auto_approve}.\n"
         f"{policy_line}"
         f"Findings: {json.dumps(items, separators=(',', ':'), ensure_ascii=False)}\n"
         "Task: record decisions with submit_review "
@@ -425,6 +472,8 @@ def _last(ctx: ToolContext, state: RunState, tool: str) -> tuple[str, dict] | No
 def report_facts(state: RunState, ctx: ToolContext) -> list[tuple[str, str, Any]]:
     """(label, placeholder, value) for the facts the executive summary may cite. Values are for the writer's
     understanding only; the report shows what the placeholder resolves to."""
+    if state.is_clustering:
+        return cluster_facts(state, ctx)
     facts: list[tuple[str, str, Any]] = []
 
     def add(label: str, tool: str, path: str, getter) -> None:
@@ -479,16 +528,34 @@ def report_facts(state: RunState, ctx: ToolContext) -> list[tuple[str, str, Any]
             continue
         oid, lab = g.output_id, g.label.replace("≥", "at least")
         fmt = "round2" if g.metric == "f1" else "pct"
-        facts.append((f"goal '{lab}': the target value", f"{{{{ref:{oid}.target_value|{fmt}}}}}", g.min_value))
+        facts.append(
+            (f"goal '{lab}': the target value", f"{{{{ref:{oid}.target_value|{fmt}}}}}", g.min_value)
+        )
         facts.append((f"goal '{lab}' met (true/false)", f"{{{{ref:{oid}.target_met}}}}", g.status == "met"))
-        facts.append((f"goal '{lab}': suggested threshold", f"{{{{ref:{oid}.recommended.threshold|round2}}}}", g.threshold))
-        facts.append((f"goal '{lab}': recall there (use |pct)", f"{{{{ref:{oid}.recommended.recall|pct}}}}", g.recall))
-        facts.append((f"goal '{lab}': precision there (use |pct)", f"{{{{ref:{oid}.recommended.precision|pct}}}}", g.precision))
+        facts.append(
+            (
+                f"goal '{lab}': suggested threshold",
+                f"{{{{ref:{oid}.recommended.threshold|round2}}}}",
+                g.threshold,
+            )
+        )
+        facts.append(
+            (f"goal '{lab}': recall there (use |pct)", f"{{{{ref:{oid}.recommended.recall|pct}}}}", g.recall)
+        )
+        facts.append(
+            (
+                f"goal '{lab}': precision there (use |pct)",
+                f"{{{{ref:{oid}.recommended.precision|pct}}}}",
+                g.precision,
+            )
+        )
     return facts
 
 
 def fallback_narrative(state: RunState, ctx: ToolContext) -> ReportNarrative:
     """Deterministic executive summary (placeholders only) used when the Principal's LLM turn fails."""
+    if state.is_clustering:
+        return ReportNarrative(executive_summary=cluster_fallback_summary(state, ctx))
     f = {label: ph for label, ph, _ in report_facts(state, ctx)}
     need = ("selected model family", "primary metric", "cross-validated score (train)", "held-out test score")
     if not all(k in f for k in need):
@@ -516,6 +583,8 @@ def decisions_text(state: RunState) -> str:
 
 
 def narrative_task(state: RunState, ctx: ToolContext) -> str:
+    if state.is_clustering:
+        return cluster_narrative_task(state, ctx, decisions_text(state))
     facts = report_facts(state, ctx)
     lines = "\n".join(f"- {label}: {ph}   (currently: {value})" for label, ph, value in facts)
     excl = state.excluded_columns()
@@ -544,6 +613,8 @@ def write_report_narrative(
 
     def validate(n: ReportNarrative) -> list[str]:
         names = run_names(state, ctx)
+        if state.is_clustering:
+            names += category_values(profile_of(ctx, state)) + [s.name for s in state.segments]
         problems = prose_problems(n.executive_summary, "executive_summary", resolver, names)
         if n.executive_summary.count("{{ref:") < 2:
             problems.append("executive_summary must cite at least two results as {{ref:...}} placeholders")
@@ -551,6 +622,9 @@ def write_report_narrative(
         for i, t in enumerate(n.next_steps):
             problems += prose_problems(t, f"next_steps[{i}]", resolver, names)
             problems += threshold_source_problems(t, f"next_steps[{i}]")
+        if state.is_clustering:
+            texts = [n.executive_summary, n.limitations or "", *n.next_steps]
+            problems += unapplied_treatment_problems(" ".join(texts), "report text")
         for where, text in (("executive_summary", n.executive_summary), ("limitations", n.limitations or "")):
             problems += missing_check_problems(text, where, state)
             problems += threshold_source_problems(text, where)

@@ -25,7 +25,7 @@ def main() -> int:
     rows: list[tuple[str, str, str, str, str]] = []
     problems = 0
     with tempfile.TemporaryDirectory() as runs:
-        for spec in manifest.datasets:
+        for spec in manifest.prediction():
             res = evaluate_benchmark(spec, DEFAULT_DIR, runs)
             if not spec.planted:
                 crit = len(res.criticals)

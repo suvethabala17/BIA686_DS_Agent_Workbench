@@ -25,6 +25,13 @@ from typing import Any
 
 from dsagent.agents.auditor import AuditReport
 from dsagent.agents.auditor import FindingDraft as AuditFinding
+from dsagent.agents.clustering import (
+    SEGMENT_TEXT_LIMIT,
+    ClusterReport,
+    SegmentDraft,
+    SegmentReport,
+    cluster_fallback_summary,
+)
 from dsagent.agents.common import THRESHOLD_SOURCE, FindingDraft, load_tool_output
 from dsagent.agents.critic import CriticVerdict
 from dsagent.agents.explainer import Explanation
@@ -40,6 +47,7 @@ from dsagent.agents.principal import (
 )
 from dsagent.agents.runtime import AgentRuntime, AgentSpec, Submission, TurnResult, call_tool
 from dsagent.core.context import ToolContext
+from dsagent.core.plan import CLUSTERING_CHAIN
 from dsagent.core.state import SEVERITY_ORDER, EvidenceRef, StepKind
 from dsagent.tools.critique import goal_target_status
 from dsagent.tools.policy import policy_exclusions
@@ -132,6 +140,11 @@ def _title(base: str, columns: list[str]) -> str:
 def write_plan(run: _Run) -> PlanDraft:
     """The fixed plan. The target is the user's; without one, only a column the goal text NAMES is accepted."""
     state = run.state
+    if state.is_clustering:
+        return PlanDraft(
+            steps=[DraftStep(kind=k, rationale="Fixed autopilot recipe.") for k in CLUSTERING_CHAIN],
+            notes=["Autopilot: a fixed recipe with no AI reasoning."],
+        )
     target, questions = None, []
     if state.goal.target is None:
         named = [
@@ -146,7 +159,9 @@ def write_plan(run: _Run) -> PlanDraft:
     return PlanDraft(
         target=target,
         metric=got[1].get("default_metric") if got else None,
-        steps=[DraftStep(kind=k, rationale="Fixed autopilot recipe.") for k in StepKind],
+        steps=[
+            DraftStep(kind=k, rationale="Fixed autopilot recipe.") for k in StepKind if k != StepKind.cluster
+        ],
         questions=questions,
         notes=["Autopilot: a fixed recipe with no AI reasoning."],
     )
@@ -304,7 +319,9 @@ def _decision_findings(run: _Run, since: int) -> list[FindingDraft]:
         out.append(
             FindingDraft(
                 severity="medium" if unmet else "info",
-                title="Goal target and decision threshold" if any("target" in p for p in parts) else "Suggested decision threshold",
+                title="Goal target and decision threshold"
+                if any("target" in p for p in parts)
+                else "Suggested decision threshold",
                 detail=" ".join([*parts, THRESHOLD_SOURCE])[:700],
                 evidence=evidence[:6],
             )
@@ -326,7 +343,11 @@ def _decision_findings(run: _Run, since: int) -> list[FindingDraft]:
 def _since(run: _Run, tool: str) -> int:
     """Index in ``tool_calls`` of the first (``validation_curve``) or last (``baseline``) call that started the
     current Model Builder battery."""
-    hits = [i for i, r in enumerate(run.state.tool_calls) if r.tool == tool and r.ok and i >= run.state.pass_start()]
+    hits = [
+        i
+        for i, r in enumerate(run.state.tool_calls)
+        if r.tool == tool and r.ok and i >= run.state.pass_start()
+    ]
     if not hits:
         return run.state.pass_start()
     return hits[0] if tool == "validation_curve" else hits[-1]
@@ -334,7 +355,9 @@ def _since(run: _Run, tool: str) -> int:
 
 def write_modeling(run: _Run) -> ModelingReport:
     since = _since(run, "baseline")
-    return ModelingReport(findings=[_winner_finding(run), _overfit_finding(run), *_decision_findings(run, since)][:5])
+    return ModelingReport(
+        findings=[_winner_finding(run), _overfit_finding(run), *_decision_findings(run, since)][:5]
+    )
 
 
 def write_tuning(run: _Run) -> ModelingReport:
@@ -381,7 +404,136 @@ def write_tuning(run: _Run) -> ModelingReport:
     return ModelingReport(findings=findings[:5])
 
 
-def write_explanation(run: _Run) -> Explanation:
+# ---- clustering ----
+def write_clustering(run: _Run) -> ClusterReport:
+    res = run.state.clustering
+    assert res is not None
+    rid = res.recommend_output_id
+    findings = [
+        FindingDraft(
+            severity="info" if res.meaningful else "medium",
+            title="Segments found" if res.meaningful else "No meaningful segments",
+            detail=ref(rid, "reason"),
+            evidence=[ev(rid, "verdict")],
+        )
+    ]
+    if res.hdbscan_output_id:
+        findings.append(
+            FindingDraft(
+                severity="info",
+                title="Cross-check with a density method",
+                detail=ref(res.hdbscan_output_id, "summary"),
+                evidence=[ev(res.hdbscan_output_id, "summary")],
+            )
+        )
+    return ClusterReport(findings=findings)
+
+
+def _words(column: str) -> str:
+    return column if re.search(r"\d", column) else column.replace("_", " ")
+
+
+def segment_name(distinguishing: list[dict[str, Any]]) -> str:
+    """A name made of the two strongest differences: "High annual spend, mostly premium"."""
+    parts = []
+    for d in distinguishing[:2]:
+        if d["kind"] == "numeric":
+            parts.append(f"{'high' if d['direction'] == 'higher' else 'low'} {_words(d['column'])}")
+        else:
+            value = str(d["value"])
+            if re.search(r"\d", value):
+                value = f"one {_words(d['column'])} group"
+            lead = "mostly" if d["cluster_value"] >= 0.5 else "more" if d["direction"] == "more" else "fewer"
+            if d["direction"] == "less":
+                lead = "fewer"
+            parts.append(f"{lead} {value}")
+    text = ", ".join(parts) or "close to average"
+    return (text[0].upper() + text[1:])[:56]
+
+
+def write_segments(run: _Run) -> SegmentReport:
+    res = run.state.clustering
+    assert res is not None
+    if res.profile_output_id is None:
+        rid = res.recommend_output_id
+        return SegmentReport(
+            findings=[
+                FindingDraft(
+                    severity="medium",
+                    title="Treat the rows as one group",
+                    detail=f"{ref(rid, 'reason')} Segments drawn from this data would not repeat on new data.",
+                    evidence=[ev(rid, "verdict")],
+                )
+            ]
+        )
+    oid, out = res.profile_output_id, load_tool_output(run.ctx, res.profile_output_id)
+    segments: list[SegmentDraft] = []
+    seen: dict[str, int] = {}
+    for c in out["clusters"]:
+        n = c["cluster"]
+        base = f"clusters[cluster={n}]"
+        sentences = []
+        for i, d in enumerate(c["distinguishing"][:3]):
+            p = f"{base}.distinguishing[{i}]"
+            if d["kind"] == "numeric":
+                sentences.append(
+                    f"{d['direction']} {d['column']} ({ref(oid, p + '.cluster_value', 'round2')} against "
+                    f"{ref(oid, p + '.overall_value', 'round2')} on average)"
+                )
+            else:
+                sentences.append(
+                    f"{d['column']} is {ref(oid, p + '.value')} for {ref(oid, p + '.cluster_value', 'pct')} of them "
+                    f"({ref(oid, p + '.overall_value', 'pct')} overall)"
+                )
+        detail = f"{ref(oid, base + '.share', 'pct')} of the rows."
+        for i, sentence in enumerate(sentences):  # whole sentences only: a cut placeholder is a bare number
+            lead = " Compared with the average: " if i == 0 else " Also "
+            if len(detail) + len(lead) + len(sentence) + 1 <= SEGMENT_TEXT_LIMIT:
+                detail += f"{lead}{sentence}."
+        name = segment_name(c["distinguishing"])
+        seen[name] = seen.get(name, 0) + 1
+        if seen[name] > 1:
+            name = f"{name} ({chr(ord('A') + seen[name] - 1)})"
+        segments.append(
+            SegmentDraft(cluster=n, name=name, description=detail, evidence=[ev(oid, base + ".share")])
+        )
+    rid = res.recommend_output_id
+    return SegmentReport(
+        segments=segments,
+        findings=[
+            FindingDraft(
+                severity="info",
+                title="What the segments are",
+                detail="Each segment is named after its two largest differences from the average row. "
+                f"{ref(rid, 'reason')}",
+                evidence=[ev(rid, "k")],
+            )
+        ],
+    )
+
+
+def write_cluster_report_text(run: _Run) -> ReportNarrative:
+    state, ctx = run.state, run.ctx
+    res = state.clustering
+    assert res is not None
+    summary = cluster_fallback_summary(state, ctx)
+    excluded = state.excluded_columns()
+    if excluded:
+        summary += f" Left out of the comparison: {_cols(excluded, 5)}."
+    return ReportNarrative(
+        executive_summary=summary[:1600],
+        limitations="No AI reasoning: only statistical checks. Segments describe similarity, not causes.",
+        next_steps=(
+            ["Check with someone who knows these customers whether each segment makes sense."]
+            if res.meaningful
+            else ["Collect columns that describe behaviour (what, how often, how much) and try again."]
+        ),
+    )
+
+
+def write_explanation(run: _Run) -> Explanation | SegmentReport:
+    if run.state.is_clustering:
+        return write_segments(run)
     oid, out = run.last("shap_global")  # type: ignore[misc]
     names = [f"features[{i}].feature" for i in range(min(3, len(out.get("features") or [])))]
     top = ", ".join(ref(oid, n) for n in names)
@@ -410,11 +562,18 @@ def write_explanation(run: _Run) -> Explanation:
 
 def write_critique(run: _Run) -> CriticVerdict:
     results = {}
-    for tool in ("verify_numbers", "leakage_checklist", "methodology_checklist"):
+    for tool in ("verify_numbers", "leakage_checklist", "methodology_checklist", "cluster_checklist"):
+        if (tool == "cluster_checklist") != run.state.is_clustering and tool != "verify_numbers":
+            results[tool] = None
+            continue
         results[tool] = run.last(tool)
     present = {k: v for k, v in results.items() if v}
-    critical = [(oid, c) for oid, o in present.values() for c in o["checks"] if not c["passed"] and c["critical"]]
-    advisory = [(oid, c) for oid, o in present.values() for c in o["checks"] if not c["passed"] and not c["critical"]]
+    critical = [
+        (oid, c) for oid, o in present.values() for c in o["checks"] if not c["passed"] and c["critical"]
+    ]
+    advisory = [
+        (oid, c) for oid, o in present.values() for c in o["checks"] if not c["passed"] and not c["critical"]
+    ]
     findings = [
         FindingDraft(
             severity="info",
@@ -455,6 +614,8 @@ def write_critique(run: _Run) -> CriticVerdict:
 def write_report_text(run: _Run) -> ReportNarrative:
     """The report's prose, from templates: plain English, every number a placeholder."""
     state, ctx = run.state, run.ctx
+    if state.is_clustering:
+        return write_cluster_report_text(run)
     f = {label: ph for label, ph, _ in report_facts(state, ctx)}
     v = {label: value for label, _, value in report_facts(state, ctx)}
     target = state.dataset.target
@@ -527,6 +688,7 @@ WRITERS: dict[str, Callable[[_Run], Any]] = {
     "submit_audit": write_audit,
     "submit_review": write_review,
     "submit_features": write_features,
+    "submit_clustering": write_clustering,
     "submit_modeling": write_modeling,
     "submit_tuning": write_tuning,
     "submit_explanation": write_explanation,
@@ -556,7 +718,7 @@ class AutopilotRuntime(AgentRuntime):
         t0 = time.perf_counter()
         writer = WRITERS[submission.name]
         run = _Run(self, ctx)
-        if submission.name == "submit_plan":
+        if submission.name == "submit_plan" and not self.state.is_clustering:
             # the planning turn is the one place an agent drives a tool itself: record the metric choices
             if self.state.dataset.task_type:
                 call_tool(ctx, spec, "list_metrics_for_task", task_type=self.state.dataset.task_type)

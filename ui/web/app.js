@@ -93,7 +93,7 @@ function renderPill() {
   const r = S.view === "run" && S.results && S.runKey ? S.results.run : null;
   const d = r ? { name: r.dataset.filename, rows: r.dataset.rows, cols: r.dataset.cols, target: r.dataset.target } : null;
   el.classList.toggle("hidden", !d);
-  el.innerHTML = d ? `<b class="p-name" title="${esc(d.name)}">${esc(d.name)}</b><span class="sep p-dims-sep">|</span><span class="mono p-dims">${int(d.rows)} × ${int(d.cols)}</span><span class="sep">|</span><span>target <span class="tgt mono">${d.target ? esc(d.target) : "—"}</span></span>` : "";
+  el.innerHTML = d ? `<b class="p-name" title="${esc(d.name)}">${esc(d.name)}</b><span class="sep p-dims-sep">|</span><span class="mono p-dims">${int(d.rows)} × ${int(d.cols)}</span><span class="sep">|</span><span>${r.task_type === "clustering" ? '<span class="tgt mono">segments</span> (no target)' : `target <span class="tgt mono">${d.target ? esc(d.target) : "—"}</span>`}</span>` : "";
 }
 /* past runs: a menu grouped into the user's own runs and evaluation runs, newest first, LOCAL time, searchable */
 const runTime = r => Date.parse(r.created_iso || (r.created ? r.created.replace(" ", "T") + "Z" : "")) || 0;
@@ -125,7 +125,7 @@ function selectRun(key) {
   S.goalShown = false;
   Object.assign(S, { view: "run", simpleScore: false, runKey: key, status: null, results: null, events: [], seen: new Set(), cursor: "0.0", sig: "", filter: null, drawer: null, thr: null, curveIdx: 0, card: undefined, scored: null, review: null, reviewAns: {}, reviewErr: null });
   $("#review").innerHTML = "";
-  render(); tick();
+  render(); tick(); syncChat();
 }
 
 /* ---------- polling ---------- */
@@ -156,7 +156,7 @@ async function loadResults() {
     if (key !== S.runKey) return;
     S.results = r;
     if (S.view !== "run") return;
-    renderPill(); renderLayout(); renderKpis(); renderSimple(); renderPanel(); renderBundle(); renderDrawer();
+    renderPill(); renderLayout(); renderTabs(); renderKpis(); renderSimple(); renderPanel(); renderBundle(); renderDrawer(); renderChat();
   } catch (e) { if (/no readable state/.test(e.message)) S.sig = ""; else notice(e.message); }
 }
 
@@ -253,7 +253,9 @@ function renderRunHead() {
   const cache = !S.full || run.mode === "autopilot" ? "" : run.llm_cache === false
     ? `<span class="chip good" title="Started from the dashboard without the LLM response cache, so every agent timing, token count and cost shown is real.">● fresh run · no LLM cache</span>`
     : run.llm_cache === true ? `<span class="chip mute" title="Some LLM answers may have come from the development cache, so timings can be shorter than a fresh run.">cached LLM responses</span>` : "";
-  el.innerHTML = `<span class="rh-goal" title="${esc(run.goal || "")}">“${esc(run.goal || "")}”</span><span class="rh-meta">${esc(localWhen(run.created_at))}${st && st.state !== "finished" ? ` · ${esc(st.state.replace(/_/g, " "))}` : ""}</span>${mode}${cache}<span class="spacer"></span><button class="btn small ${S.full ? "ghost" : "primary"}" data-full>${S.full ? "← Simple view" : "Show full analysis"}</button>`;
+  const child = r.whatif ? `<button class="chip warn linkchip" data-open-run="${esc(r.whatif.parent_run_id)}" title="A new run made from another one; judged by cross-validation only. Click to open the original.">What-if: ${esc(r.whatif.change || "")} · open original</button>` : "";
+  const kids = (r.what_ifs || []).slice(-2).map(k => `<button class="chip info linkchip" data-open-run="${esc(k.run_id)}" title="A what-if run made from this one">what-if: ${esc(k.change)} →</button>`).join("");
+  el.innerHTML = `<span class="rh-goal" title="${esc(run.goal || "")}">“${esc(run.goal || "")}”</span><span class="rh-meta">${esc(localWhen(run.created_at))}${st && st.state !== "finished" ? ` · ${esc(st.state.replace(/_/g, " "))}` : ""}</span>${mode}${cache}${child}${kids}<span class="spacer"></span><button class="btn small ${S.full ? "ghost" : "primary"}" data-full>${S.full ? "← Simple view" : "Show full analysis"}</button>`;
 }
 function renderGoalCheck() {
   const el = $("#goalcheck");
@@ -269,6 +271,7 @@ function renderKpis() {
   const el = $("#kpis");
   renderRunHead(); renderGoalCheck();
   if (!r) { el.innerHTML = [1, 2, 3, 4].map(() => '<div class="skeleton"></div>').join(""); return; }
+  if (isClustering(r)) return clusterKpis(r, el);
   const k = r.kpis, c = k.champion, l = k.leakage, f = k.features, cr = k.critic;
   const line = (lab, v) => `<div>${lab} <span class="num">${v}</span></div>`;
   const hib = c.higher_is_better !== false;
@@ -276,7 +279,7 @@ function renderKpis() {
   el.innerHTML =
     kpiCard("Champion model", "The best predictor", r.tips.kpi_champion,
       `${c.family ? esc(title(c.family)) : DASH}${c.metric_label ? `<small>${esc(c.metric_label)}</small>` : ""}`,
-      line(`CV ${esc(c.metric_label || "score")}`, `${metricFmt(c.metric, c.cv_mean)}${isNum(c.cv_mean) ? ` <span style="color:var(--muted)">± ${metricFmt(c.metric, c.cv_std)}</span>` : ""}`) +
+      line(`CV ${esc(c.metric_label || "score")}`, `${metricFmt(c.metric, c.cv_mean)}${isNum(c.cv_mean) && isNum(c.cv_std) ? ` <span style="color:var(--muted)">± ${metricFmt(c.metric, c.cv_std)}</span>` : ""}`) +
       line("Held-out", metricFmt(c.metric, c.test_score)) + line("Dummy baseline", metricFmt(c.metric, c.baseline)),
       c.within_cv_noise == null ? "" : chip(c.within_cv_noise ? "held-out within CV noise" : "held-out outside CV noise", c.within_cv_noise ? "good" : "warn")) +
     kpiCard("Leakage Guard", "Columns that cheat", r.tips.kpi_leakage,
@@ -284,16 +287,27 @@ function renderKpis() {
       l.blocked.length ? l.blocked.slice(0, 3).map(b => `<div><span class="col-tag">${esc(b.column)}</span> <span class="mini">${b.by === "policy" ? "policy" : "principal"}</span></div>`).join("") : (l.n_blocked === 0 ? "<div>No suspicious columns found</div>" : "<div>Waiting for the audit</div>"),
       l.overridden.length ? chip(`${l.overridden.length} overridden`, "warn") : l.n_blocked != null ? chip(l.n_blocked ? "leak prevented" : "all clear", l.n_blocked ? "warn" : "good") : "") +
     kpiCard("Feature Engineering", "New input ideas", r.tips.kpi_features,
-      noIdeas ? "Plain columns" : f.tested == null ? DASH : `${int(f.kept)}<small>kept</small> <span style="color:var(--muted);font-size:15px;font-weight:500">/ ${int(f.rejected)} rejected</span>`,
-      noIdeas ? "<div>Autopilot uses your columns as they are; it invents no new inputs</div>" : (f.tested != null && f.kept === 0 ? "<div>No new idea beat the plain features</div>" : line("Gain over plain features", f.gain == null ? DASH : (hib ? "+" : "−") + fmt(Math.abs(f.gain), 4))) + line("Plain baseline CV", fmt(f.baseline_mean)),
-      f.tested == null || noIdeas ? "" : chip(f.kept_baseline ? "plain features kept" : "engineered features kept", f.kept_baseline ? "mute" : "good")) +
+      r.whatif ? "Not re-run" : noIdeas ? "Plain columns" : f.tested == null ? DASH : `${int(f.kept)}<small>kept</small> <span style="color:var(--muted);font-size:15px;font-weight:500">/ ${int(f.rejected)} rejected</span>`,
+      r.whatif ? "<div>A what-if keeps the original run's inputs</div>" : noIdeas ? "<div>Autopilot uses your columns as they are; it invents no new inputs</div>" : (f.tested != null && f.kept === 0 ? "<div>No new idea beat the plain features</div>" : line("Gain over plain features", f.gain == null ? DASH : (hib ? "+" : "−") + fmt(Math.abs(f.gain), 4))) + line("Plain baseline CV", fmt(f.baseline_mean)),
+      f.tested == null || noIdeas || r.whatif ? "" : chip(f.kept_baseline ? "plain features kept" : "engineered features kept", f.kept_baseline ? "mute" : "good")) +
     kpiCard("Critic", "The reviewer", r.tips.kpi_critic,
-      cr.total == null ? DASH : `${int(cr.passed)}<small>/ ${int(cr.total)} checks passed</small>`,
+      r.whatif ? "Not re-run" : cr.total == null ? DASH : `${int(cr.passed)}<small>/ ${int(cr.total)} checks passed</small>`,
       line("Sign-off", cr.total == null ? DASH : cr.signoff ? "yes" : "no") + line("Brier score", fmt(cr.brier, 4)) + line("Calibration", cr.calibration ? esc(title(cr.calibration).toLowerCase()) : DASH),
       cr.total == null ? "" : chip(cr.signoff ? "signed off" : "not signed off", cr.signoff ? "good" : "bad"));
 }
 
 /* ---------- tabs ---------- */
+const TAB_NAMES = { diag: ["Agent Diagnostics &amp; Explainability", "Diagnostics"], models: ["Models &amp; Tuning", "Models"] };
+const CLUSTER_TAB_NAMES = { diag: ["Segments", "Segments"], models: ["Choosing the number of segments", "Choosing k"] };
+function renderTabs() {
+  const cl = isClustering(S.results) && S.view === "run";
+  for (const [id, names] of Object.entries(cl ? CLUSTER_TAB_NAMES : TAB_NAMES)) {
+    const b = document.querySelector(`.tab[data-tab="${id}"]`);
+    b.innerHTML = `<span class="l">${names[0]}</span><span class="s">${names[1]}</span>`;
+  }
+  document.querySelector('.tab[data-tab="code"]').classList.toggle("hidden", cl);
+  if (cl && S.tab === "code") S.tab = "diag";
+}
 function renderPanel() {
   const p = $("#panel");
   const r = S.results;
@@ -302,7 +316,8 @@ function renderPanel() {
   if (S.view !== "run") return;
   if (!S.full) { if (S.simpleScore && r) renderScore(r, $("#simpleScore")); return; }
   if (!r) { p.innerHTML = waiting("Loading…"); return; }
-  ({ diag: renderDiag, audit: renderAudit, models: renderModels, code: renderCode, report: renderReport, score: renderScore }[S.tab] || renderDiag)(r, p);
+  const cl = isClustering(r);
+  ({ diag: cl ? clusterTab : renderDiag, audit: renderAudit, models: cl ? clusterKTab : renderModels, code: renderCode, report: renderReport, score: renderScore }[S.tab] || renderDiag)(r, p);
 }
 
 /* ---------- Human review of the decisions (Phase 6): the run pauses until a person answers ---------- */
@@ -368,10 +383,10 @@ async function renderScore(r, p) {
   }
   const c = S.card;
   if (!c) { p.innerHTML = waiting("No saved model yet. The model is saved right after the final evaluation; runs from before Phase 6 have none."); return; }
-  const isBin = c.task_type === "binary";
+  const isBin = c.task_type === "binary", isCl = c.task_type === "clustering";
   const feats = c.features.map(f => `<span class="col-tag" title="${esc(f.semantic_type)}">${esc(f.name)}</span>`).join(" ");
   const excl = c.excluded.length ? `<table class="t"><tr><th>Column</th><th>By</th><th>Why</th></tr>${c.excluded.map(e => `<tr><td class="mono">${esc(e.column)}</td><td>${esc(e.by)}</td><td>${esc(e.reason)}</td></tr>`).join("")}</table>` : '<div class="mini">None.</div>';
-  const cardBody = `<div class="k-lines" style="gap:5px">
+  const cardBody = isCl ? clusterScoreCard(c) : `<div class="k-lines" style="gap:5px">
       <div>Predicts <b>${esc(c.target)}</b> (${esc(c.task_type)}) with <b>${esc(title(c.family))}</b></div>
       <div>${esc(c.metric)}: CV <span class="num">${metricFmt(c.metric, c.cv_mean)} ± ${metricFmt(c.metric, c.cv_std)}</span> · held-out <span class="num">${metricFmt(c.metric, c.test_score)}</span></div>
       ${isBin ? `<div>Decision: <b>${esc(c.positive_class)}</b> when P(${esc(c.positive_class)}) ≥ <span class="num">${fmt(c.threshold, 2)}</span> <span class="mini">(${esc(c.threshold_source)})</span></div>` : ""}
@@ -385,22 +400,22 @@ async function renderScore(r, p) {
     const d = sc.doc, rep = d.schema_report;
     const reasons = row => row.reasons.map(x => `<span class="chip ${x.shap >= 0 ? "pos" : "neg"}" title="SHAP ${x.shap >= 0 ? "+" : ""}${x.shap.toFixed(3)} (pushes toward ${esc(d.explained_class || "a higher prediction")} when positive)">${esc(x.column ? `${x.column}=${x.value ?? "missing"}` : x.feature)} ${x.shap >= 0 ? "▲" : "▼"}</span>`).join(" ");
     const inCols = c.features.slice(0, 4).map(f => f.name);
-    const rows = d.rows.map((row, i) => `<tr><td class="r mini">${row.row + 1}</td>
+    const rows = isCl ? "" : d.rows.map((row, i) => `<tr><td class="r mini">${row.row + 1}</td>
         <td><b>${esc(isBin ? row.decision : (typeof row.prediction === "number" ? metricFmt("rmse", row.prediction) : row.prediction))}</b></td>
         ${d.task_type === "regression" ? "" : `<td class="r num">${pct(row.probability, 1)}</td>`}
         <td>${reasons(row) || DASH}</td>
         ${inCols.map(n => `<td class="mono mini">${D((d.input_preview[i] || {})[n])}</td>`).join("")}</tr>`).join("");
     const head = `<tr><th class="r">#</th><th>${isBin ? "Decision" : "Prediction"}</th>${d.task_type === "regression" ? "" : `<th class="r">${isBin ? `P(${esc(c.positive_class)})` : "Probability"}</th>`}<th>Top reasons (SHAP)</th>${inCols.map(n => `<th>${esc(n)}</th>`).join("")}</tr>`;
     const notes = [...(rep.extra_ignored.length ? [`Ignored extra column(s): ${rep.extra_ignored.join(", ")}`] : []), ...rep.notes];
-    out = gcard(`Scored ${int(d.n_rows)} rows`, "Predictions from the saved model. Reasons are the features that moved each prediction most (SHAP), for up to 200 rows.",
+    out = gcard(`Scored ${int(d.n_rows)} rows`, isCl ? "Each new row is cleaned like the training data and assigned to the nearest segment by the saved model." : "Predictions from the saved model. Reasons are the features that moved each prediction most (SHAP), for up to 200 rows.",
       `<div class="codebar"><span>${esc(d.summary)}</span><span class="spacer"></span><a class="btn small" href="${esc(d.download_url)}" download>⬇ Download scored CSV</a></div>
        ${notes.length ? `<div class="mini" style="margin:6px 0">${notes.map(esc).join(" · ")}</div>` : ""}
-       <div class="tscroll"><table class="t">${head}${rows}</table></div>${d.n_rows > d.preview_rows ? `<div class="mini">Showing ${int(d.preview_rows)} of ${int(d.n_rows)} rows; the download has all of them.</div>` : ""}`,
+       ${isCl ? clusterScored(c, d) : `<div class="tscroll"><table class="t">${head}${rows}</table></div>`}${d.n_rows > d.preview_rows ? `<div class="mini">Showing ${int(d.preview_rows)} of ${int(d.n_rows)} rows; the download has all of them.</div>` : ""}`,
       { cls: "span2", plain: "What the model says about each new row" });
   }
   p.innerHTML = `<div class="grid2">
-      ${gcard("Saved model", "The pipeline the final evaluation refit on all training rows, saved with skops, plus its model card.", cardBody, { plain: "The model you can reuse" })}
-      ${gcard("Score a new file", "Upload rows with the same columns as the training data (the target column is optional). They are cleaned exactly like the training upload.",
+      ${gcard("Saved model", isCl ? "The preprocessing and clustering fitted on every row, saved with skops, plus its model card." : "The pipeline the final evaluation refit on all training rows, saved with skops, plus its model card.", cardBody, { plain: "The model you can reuse" })}
+      ${gcard("Score a new file", `Upload rows with the same columns as the training data${isCl ? "" : " (the target column is optional)"}. They are cleaned exactly like the training upload.`,
         `<div class="k-lines" style="gap:8px"><div><button class="btn primary small" id="scoreBtn">Upload CSV to score</button> <input type="file" id="scoreFile" accept=".csv,.tsv,.parquet,.xlsx,.xls" hidden> <span class="mini" id="scoreMsg"></span></div>
          <div class="mini">Needs: ${feats}</div></div>`, { plain: "Use the model on new rows" })}
       ${gcard("Columns the model does not use", "Excluded by the leakage policy, the Principal, a reviewer, or skipped by the feature pipeline.", excl, { cls: "span2" })}
@@ -486,7 +501,8 @@ function renderAudit(r, p) {
   const kindChip = d => ({ policy: chip("policy", "warn"), principal: chip("principal", "info"), override: chip("override", "bad") }[d.kind] || chip(d.kind));
   const dec = a.decisions.length ? `<table class="t"><tr><th>Column</th><th>Action</th><th>By</th><th>Status</th></tr>${a.decisions.map(d => `<tr><td><span class="col-tag">${D(d.column)}</span><div class="mini" style="margin-top:4px">${esc(d.rationale).slice(0, 190)}</div></td><td>${esc(title(d.action))}</td><td>${kindChip(d)}</td><td>${chip(d.status, d.status === "approved" ? "good" : "mute")}</td></tr>`).join("")}</table>` : `<div class="mini">No exclusion decisions: nothing needed to be blocked.</div>`;
   const ls = a.leak_screen;
-  const leak = ls ? `<table class="t"><tr><th>Column</th><th>Alone predicts target (${esc(ls.metric)})</th></tr>${ls.rows.map(x => `<tr><td><span class="col-tag">${esc(x.column)}</span></td><td><div class="bar-cell"><div class="track"><i class="${x.severity ? "hot" : ""}" style="width:${isNum(x.cv_score) ? Math.max(0, Math.min(1, x.cv_score)) * 100 : 0}%"></i></div><span class="num">${fmt(x.cv_score, 3)}</span>${x.severity ? chip(x.severity, "bad") : ""}</div></td></tr>`).join("")}</table><div class="mini" style="margin-top:6px">Chance level is ${fmt(ls.rows[0] ? ls.rows[0].chance : null, 2)}; thresholds: high ${fmt(ls.high_threshold, 2)}, critical ${fmt(ls.critical_threshold, 2)}.</div>` : waiting("Appears after the audit.");
+  const noLeak = isClustering(r) ? '<div class="mini">There is no target column, so no column can give an answer away.</div>' : waiting("Appears after the audit.");
+  const leak = ls ? `<table class="t"><tr><th>Column</th><th>Alone predicts target (${esc(ls.metric)})</th></tr>${ls.rows.map(x => `<tr><td><span class="col-tag">${esc(x.column)}</span></td><td><div class="bar-cell"><div class="track"><i class="${x.severity ? "hot" : ""}" style="width:${isNum(x.cv_score) ? Math.max(0, Math.min(1, x.cv_score)) * 100 : 0}%"></i></div><span class="num">${fmt(x.cv_score, 3)}</span>${x.severity ? chip(x.severity, "bad") : ""}</div></td></tr>`).join("")}</table><div class="mini" style="margin-top:6px">Chance level is ${fmt(ls.rows[0] ? ls.rows[0].chance : null, 2)}; thresholds: high ${fmt(ls.high_threshold, 2)}, critical ${fmt(ls.critical_threshold, 2)}.</div>` : noLeak;
   const pr = a.profile;
   const prof = pr ? `<div class="mini" style="margin-bottom:8px"><span class="num">${int(pr.n_rows)}</span> rows × <span class="num">${int(pr.n_cols)}</span> columns · ${Object.entries(pr.type_counts).map(([k, v]) => `${v} ${k}`).join(", ")} · missing cells <span class="num">${pct(pr.pct_missing_cells, 1)}</span></div>
     <table class="t"><tr><th>Column</th><th>Type</th><th class="r">Missing</th><th class="r">Unique</th><th class="r">Mean / top value</th></tr>${pr.columns.map(c => `<tr><td><span class="col-tag">${esc(c.name)}</span></td><td>${esc(c.type)}</td><td class="r num">${pct(c.pct_missing, 1)}</td><td class="r num">${int(c.n_unique)}</td><td class="r num">${c.numeric ? fmt(c.numeric.mean, 2) : c.top_values && c.top_values[0] ? esc(c.top_values[0].value) : "—"}</td></tr>`).join("")}</table>` : waiting("Appears after profiling.");
@@ -494,7 +510,7 @@ function renderAudit(r, p) {
     <div>${gcard("Findings", r.tips.kpi_leakage, findHtml, { plain: "Problems the auditor spotted", cls: "", noCap: false })}</div>
     <div style="display:grid;gap:14px;align-content:start">
       ${gcard("Decisions", "Who decided to exclude a column: the code policy (a guarantee based on tool evidence), the Principal agent, or an explicit override.", dec, { plain: "What we did about it" })}
-      ${gcard("Leakage screen", "Each column is used ALONE to predict the target. A column that alone is nearly perfect is almost certainly leaking the answer.", leak, { plain: "Can one column give away the answer?" })}
+      ${gcard("Leakage screen", isClustering(r) ? "" : "Each column is used ALONE to predict the target. A column that alone is nearly perfect is almost certainly leaking the answer.", leak, { plain: "Can one column give away the answer?" })}
       ${gcard("Data profile", "A summary of every column: its type, how much is missing and how many different values it has.", prof, { plain: "What the data looks like" })}
     </div></div>`;
 }
@@ -616,7 +632,7 @@ function renderLayout() {
   document.body.classList.toggle("full", full);
 }
 function render() {
-  renderLayout(); renderPill(); renderBusy(); renderPast();
+  renderLayout(); renderTabs(); renderPill(); renderBusy(); renderPast(); syncChat(); renderChat();
   if (S.view === "welcome") return renderWelcome();
   if (S.view === "setup") return renderSetup();
   if (S.view === "eval") return renderPanel();
@@ -644,6 +660,9 @@ function setFull(on) {
 document.addEventListener("click", e => {
   const t = e.target;
   if (!t.isConnected) return;  // the screen was redrawn by this same click
+  if (chatClick(t)) return;
+  const other = t.closest("[data-open-run]");
+  if (other) { selectRun(other.dataset.openRun); return; }
   if (flowClick(t)) return;
   if (t.closest("[data-full]")) { setFull(!S.full); return; }
   const ag = t.closest("[data-agent]");
@@ -711,13 +730,14 @@ window.addEventListener("resize", () => { document.querySelectorAll(".chart").fo
   if (hp.get("agent")) S.full = true;
   if (hp.get("plain")) S.plain = hp.get("plain") === "1";
   $("#plainToggle").checked = S.plain; document.body.classList.toggle("plain", S.plain);
-  initDrop();
+  initDrop(); initChat();
   setLog(hp.get("log") === "1");  // the event log starts collapsed to a one-line bar
   render();  // the welcome screen: no run is ever opened unless the address names one
   try { [S.datasets, S.profiles] = await Promise.all([api("/api/datasets"), api("/api/profiles")]); } catch (e) { notice("Could not reach the API: " + e.message); }
   await loadRuns();
+  if (hp.get("chat") === "1") setChat(true);
   if (hp.get("run")) { selectRun(hp.get("run")); if (hp.get("agent")) { S.filter = S.drawer = hp.get("agent"); } }
   else if (hp.get("view") === "eval" || hp.get("tab") === "eval") openEval();
   else if (hp.get("sample")) pickBenchmark(hp.get("sample"));
-  else if (S.view === "welcome") { if (hp.get("samples") === "1") S.samplesOpen = true; render(); }  // do not close a picker already opened
+  else if (S.view === "welcome") { if (hp.get("samples") === "1") S.samplesOpen = true; render(); syncChat(true); }  // do not close a picker already opened
 })();

@@ -81,7 +81,7 @@ def build(autopilot_eval: str, agent_evals: list[str], data_dir: Path) -> dict[s
     auto = _scorecard(autopilot_eval)
     agents = {e: [r for r in _scorecard(e) if r["profile"] == "claude_dev"] for e in agent_evals}
     rows: list[dict[str, Any]] = []
-    for spec in manifest.datasets:
+    for spec in manifest.prediction():
         must = {c for p in spec.planted if p.expected_exclusion == "must" for c in p.columns}
         mine = [r for r in auto if r["dataset"] == spec.name]
         theirs, source = [], ""

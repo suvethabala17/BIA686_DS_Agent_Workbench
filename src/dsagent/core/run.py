@@ -14,7 +14,7 @@ from pathlib import Path
 import polars as pl
 
 from dsagent.core.config import RunLimits, load_limits
-from dsagent.core.goals import with_parsed_targets
+from dsagent.core.goals import wants_clustering, with_parsed_targets
 from dsagent.core.loading import LoadResult, infer_task_type, load_dataset
 from dsagent.core.paths import RunPaths
 from dsagent.core.splitting import create_split
@@ -67,6 +67,7 @@ def start_run(
     limits: RunLimits | None = None,
     run_id: str | None = None,
     auto_approve: bool = True,
+    task: str | None = None,
 ) -> tuple[RunState, pl.DataFrame]:
     """Load the file and create a RunState with NO split yet. Returns ``(state, loaded_frame)``.
 
@@ -74,10 +75,17 @@ def start_run(
     known. The loaded frame is never given to an agent.
     """
     limits = limits or load_limits()
+    clustering = target is None and (task == "clustering" or (task is None and wants_clustering(goal)))
+    if task == "clustering" and target is not None:
+        raise ValueError("A clustering run has no target column; remove the target or pick prediction.")
     loaded = load_dataset(path, limits=limits, target=target, time_column=time_column)
     state = _make_state(
-        loaded, UserGoal(text=goal, target=target, metric=metric), limits, run_id, auto_approve
-    )
+        loaded, UserGoal(text=goal, target=target, metric=None if clustering else metric), limits, run_id,
+        auto_approve,
+    )  # fmt: skip
+    if clustering:
+        state.dataset.task_type = "clustering"
+        state.dataset.time_column = None
     RunPaths.for_run(state.run_id, runs_root).ensure()
     save_state(state, runs_root)
     return state, loaded.df

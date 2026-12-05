@@ -35,7 +35,9 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 import dsagent.tools.charts  # noqa: F401  (importing registers the tools in TOOL_REGISTRY)
+import dsagent.tools.chat  # noqa: F401
 import dsagent.tools.classification  # noqa: F401
+import dsagent.tools.clustering  # noqa: F401
 import dsagent.tools.critique  # noqa: F401
 import dsagent.tools.explain  # noqa: F401
 import dsagent.tools.export  # noqa: F401
@@ -181,8 +183,6 @@ def call_tool(ctx: ToolContext, agent: AgentSpec, name: str, /, **kwargs: Any):
         ctx.agent = prev
 
 
-
-
 # ---- what the LLM sees of a tool result -------------------------------------------------------------------
 def _scalar(v: Any) -> bool:
     return v is None or isinstance(v, (str, int, float, bool))
@@ -212,6 +212,9 @@ def compact_result(out: BaseModel, *, max_items: int = 6, max_chars: int = 2400)
     """Compact JSON of a tool output for the LLM: summary, scalar fields, and the first rows of each list
     (with their list position ``i``, so the agent can cite ``issues[0].metrics.x``). Figures and big nested
     structures are left out; they stay on disk for the UI."""
+    view = getattr(out, "llm_view", None)
+    if view is not None:  # a tool that chooses itself what the agent sees (chat tools: the citable facts)
+        return json.dumps(view(), separators=(",", ":"), ensure_ascii=False, default=str)
     d = out.model_dump(mode="json")
     for items in (max_items, 3, 1):
         res: dict[str, Any] = {"output_id": d.get("output_id"), "summary": d.get("summary")}

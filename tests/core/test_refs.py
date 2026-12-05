@@ -108,6 +108,8 @@ def test_format_examples_from_the_spec():
     assert format_with(0.018, "pct") == "1.8%"
     assert format_with(12.6, "int") == "13"
     assert format_with(0.9312, "round2") == "0.93"
+    assert format_with(0.0031, "round2") == "0.0031"  # a small non-zero number never reads as zero
+    assert format_with(-0.0123, "round2") == "-0.01" and format_with(0.0, "round2") == "0.00"
     assert format_with(0.9312, None) == "0.9312"
 
 

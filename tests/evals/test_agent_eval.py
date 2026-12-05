@@ -36,17 +36,18 @@ def test_plan_is_profile_major_and_counts(manifest):
     plan = plan_runs(["claude_dev", "claude"], ["leaky_churn", "clean_housing"], 2)
     assert len(plan) == 8 and [s.profile for s in plan[:4]] == ["claude_dev"] * 4
     assert plan[0].key == "claude_dev__leaky_churn__r1" and "_" not in plan[0].run_id.replace("-", "")
-    assert parse_datasets("all", manifest) == [d.name for d in manifest.datasets]
+    # the clustering datasets have their own eval (run_cluster_evals.py)
+    assert parse_datasets("all", manifest) == [d.name for d in manifest.prediction()]
     assert "injection_leak" in parse_datasets("all", manifest)
     assert parse_datasets("leaky_churn, clean_housing", manifest) == ["leaky_churn", "clean_housing"]
-    with pytest.raises(ValueError, match="unknown dataset"):
+    with pytest.raises(ValueError, match="unknown prediction dataset"):
         parse_datasets("nope", manifest)
     with pytest.raises(ValueError):
         plan_runs(["claude_dev"], ["leaky_churn"], 0)
 
 
 def test_goal_is_neutral_and_never_leaks_the_planted_problem(manifest):
-    for d in manifest.datasets:
+    for d in manifest.prediction():
         g = goal_for(d)
         assert d.target in g
         assert all(c not in g for p in d.planted for c in p.columns if c != d.target)

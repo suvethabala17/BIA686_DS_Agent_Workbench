@@ -27,12 +27,30 @@ STEP_OWNER: dict[StepKind, str] = {
     StepKind.profile: DATA_AUDITOR,
     StepKind.quality: DATA_AUDITOR,
     StepKind.features: FEATURE_ENGINEER,
+    StepKind.cluster: MODEL_BUILDER,
     StepKind.modeling: MODEL_BUILDER,
     StepKind.tuning: MODEL_BUILDER,
     StepKind.explain: EXPLAINER,
     StepKind.critique: CRITIC,
     StepKind.final_evaluation: PRINCIPAL,
     StepKind.report: PRINCIPAL,
+}
+
+# The clustering path (no target): no features / modeling / tuning / final evaluation steps.
+CLUSTERING_CHAIN: tuple[StepKind, ...] = (
+    StepKind.profile,
+    StepKind.quality,
+    StepKind.cluster,
+    StepKind.explain,
+    StepKind.critique,
+    StepKind.report,
+)
+CLUSTERING_NEEDS: dict[StepKind, tuple[StepKind, ...]] = {
+    StepKind.quality: (StepKind.profile,),
+    StepKind.cluster: (StepKind.quality,),
+    StepKind.explain: (StepKind.cluster,),
+    StepKind.critique: (StepKind.explain,),
+    StepKind.report: (StepKind.critique,),
 }
 
 # canonical order of the closed vocabulary
@@ -82,8 +100,11 @@ class PlanError(ValueError):
         self.problems = problems
 
 
-def validate_plan(plan: Plan) -> Plan:
-    """Return a repaired, canonical copy of ``plan`` or raise ``PlanError``. Pure and idempotent."""
+def validate_plan(plan: Plan, *, clustering: bool = False) -> Plan:
+    """Return a repaired, canonical copy of ``plan`` or raise ``PlanError``. Pure and idempotent.
+
+    ``clustering=True``: the clustering prerequisites apply and steps outside the clustering path are illegal;
+    otherwise a ``cluster`` step is illegal."""
     problems: list[str] = []
     if not plan.steps:
         raise PlanError(["the plan has no steps"])
@@ -98,9 +119,15 @@ def validate_plan(plan: Plan) -> Plan:
         bad = [d for d in s.depends_on if d not in ids]
         if bad:
             problems.append(f"step {s.id!r} depends on unknown step(s) {bad}")
+    for s in plan.steps:
+        if clustering and s.kind not in CLUSTERING_CHAIN:
+            problems.append(f"step {s.id!r}: {s.kind.value} is not part of a clustering run")
+        if not clustering and s.kind == StepKind.cluster:
+            problems.append(f"step {s.id!r}: cluster is only for runs without a target")
     if problems:
         raise PlanError(problems)
 
+    needs_of, after_of = (CLUSTERING_NEEDS, {}) if clustering else (NEEDS, AFTER)
     notes = list(plan.notes)
     by_kind: dict[StepKind, PlanStep] = {}
     for s in plan.steps:
@@ -114,7 +141,7 @@ def validate_plan(plan: Plan) -> Plan:
     while changed:
         changed = False
         for kind in list(by_kind):
-            for need in NEEDS.get(kind, ()):
+            for need in needs_of.get(kind, ()):
                 if need not in by_kind:
                     by_kind[need] = PlanStep(
                         id="",
@@ -131,7 +158,7 @@ def validate_plan(plan: Plan) -> Plan:
     new_id = {s.kind: f"s{i + 1}" for i, s in enumerate(ordered)}
     steps: list[PlanStep] = []
     for s in ordered:
-        deps = [k for k in (*NEEDS.get(s.kind, ()), *AFTER.get(s.kind, ())) if k in by_kind]
+        deps = [k for k in (*needs_of.get(s.kind, ()), *after_of.get(s.kind, ())) if k in by_kind]
         steps.append(
             s.model_copy(
                 update={

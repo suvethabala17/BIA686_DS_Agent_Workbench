@@ -55,6 +55,7 @@ class ThresholdAnalysisInput(ToolInput):
     target_recall: float | None = Field(None, gt=0, le=1, description="Overrides the goal text.")
     target_precision: float | None = Field(None, gt=0, le=1, description="Overrides the goal text.")
     target_f1: float | None = Field(None, gt=0, le=1, description="Overrides the goal text.")
+    at_threshold: float | None = Field(None, ge=0, le=1, description="Also report this decision threshold.")
 
 
 class ThresholdAnalysisOutput(ToolOutput):
@@ -72,6 +73,7 @@ class ThresholdAnalysisOutput(ToolOutput):
     best_f1: ThresholdPoint
     recommended: ThresholdPoint
     recommended_reason: str
+    chosen_point: ThresholdPoint | None = None  # the scores at ``at_threshold`` (the nearest evaluated one)
     title: str
     figure: dict
 
@@ -180,6 +182,9 @@ def threshold_analysis(ctx: ToolContext, inp: ThresholdAnalysisInput) -> Thresho
     elif (parsed := parse_metric_target(inp.goal_text)) is not None:
         (kind, value), source = parsed, "goal"
     rec, why, met = _recommend(points, kind, value)
+    chosen = (
+        None if inp.at_threshold is None else min(points, key=lambda pt: abs(pt.threshold - inp.at_threshold))
+    )
     default = next(pt for pt in points if abs(pt.threshold - 0.5) < 1e-9)
     scored = [pt for pt in points if pt.f1 is not None]
     best = max(scored, key=lambda pt: (pt.f1, pt.threshold)) if scored else default
@@ -221,6 +226,7 @@ def threshold_analysis(ctx: ToolContext, inp: ThresholdAnalysisInput) -> Thresho
         best_f1=best,
         recommended=rec,
         recommended_reason=why,
+        chosen_point=chosen,
         title=title,
         figure=fig_json(fig),
     )

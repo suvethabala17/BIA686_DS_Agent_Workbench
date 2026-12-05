@@ -149,6 +149,7 @@ class StepKind(StrEnum):
     profile = "profile"
     quality = "quality"
     features = "features"
+    cluster = "cluster"                # clustering runs only (Phase 9)
     modeling = "modeling"
     tuning = "tuning"
     explain = "explain"
@@ -488,6 +489,42 @@ labelled it "high", nothing excluded it, the Critic signed off CV 0.836 vs the h
   reveals the rest (remembered in `localStorage`). Plain English is on by default.
 - **Comparison.** `scripts/compare_autopilot.py` builds `evals/results/autopilot_vs_agents.json` from saved runs;
   see [AUTOPILOT_VS_AGENTS.md](AUTOPILOT_VS_AGENTS.md) and the Evaluation page.
+
+### Phase 9 as built: chat and clustering
+
+**Chat (`agents/chat.py`, `tools/chat.py`).** A conversational front end, not a pipeline specialist. Allowlist:
+`inspect_dataset`, `suggest_targets`, `start_run`, `get_run_status`, `explain_finding`, `compare_runs`,
+`what_if`. The prompt holds column names and types, the facts that may be quoted (each with its `{{ref:...}}`
+placeholder), finding titles and the last few messages; never rows. Code, not the prompt, guarantees:
+
+- a reply with an unresolved reference, a bare number or a tool name is sent back; if no grounded reply appears,
+  a fixed sentence without numbers is shown instead;
+- `start_run` refuses a target (or "no target") the user has not named or confirmed; at most two clarifying
+  questions; a reply that starts a run is a one-line plan. The run's goal is the user's own words, so the model
+  cannot slip instructions to the pipeline agents;
+- a policy exclusion cannot be lifted (only the human review's typed override can), and nothing reads a held-out
+  test split;
+- in Autopilot mode there is no chat.
+
+History is `chat.jsonl` in the run folder (`runs/_chat/<session>` before a run exists, copied over when the run
+starts). Chat tool outputs live in `<run>/chat/outputs` with ids above 9000.
+
+**What-if (`agents/whatif.py`).** A deterministic child run (no LLM): a copy of the parent's training data only
+(never the test split, which is marked as used), the parent's exclusions plus the change, the same CV folds. It is
+judged on cross-validation and compared with the parent by `compare_runs`; the parent folder is only read. A
+what-if writes no report and saves no model.
+
+**Clustering (`tools/clustering.py`, `agents/clustering.py`).** Task type `clustering`: chosen with "No target" or
+detected from a goal that asks for groups. No target, so no split: every row is saved as the development data.
+Path: Principal, Data Auditor, (human review), Model Builder with a clustering allowlist (the "Cluster Builder"
+role, so the team stays Principal + 5), Explainer (names each segment from its profile), Critic
+(`cluster_checklist`), report. k = 2..10 is scored with silhouette, Davies-Bouldin, Calinski-Harabasz, inertia,
+GMM BIC, bootstrap stability (adjusted Rand index) and the silhouette of structure-free copies of the data. The
+rule: among k that are stable (at least 0.75), beat the structure-free reference by 0.05, have silhouette of at
+least 0.15 and no group under 2 % of the rows, take the smallest within 0.02 of the best; otherwise report "no
+meaningful clusters". k-means is preferred unless a Gaussian mixture is clearly better; HDBSCAN is a cross-check.
+The saved pipeline assigns new rows to a segment. Evaluation: `scripts/run_cluster_evals.py`
+(`evals/results/phase9-clustering/clustering.md`).
 
 ## 5. LLM layer (`dsagent.llm`)
 

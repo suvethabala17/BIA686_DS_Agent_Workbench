@@ -33,8 +33,11 @@ from typing import Any
 import polars as pl
 from pydantic import BaseModel, ConfigDict, Field
 
-from dsagent.agents.graph import run_agents
+from dsagent.agents import chat as chat_agent
+from dsagent.agents.graph import make_llm, run_agents
 from dsagent.agents.tracing import read_trace
+from dsagent.agents.whatif import FINISHED as WHATIF_FINISHED
+from dsagent.agents.whatif import run_what_if
 from dsagent.core.config import RunLimits, default_runs_root
 from dsagent.core.display import family_label, name_families
 from dsagent.core.loading import SUPPORTED_SUFFIXES
@@ -45,6 +48,7 @@ from dsagent.core.state import RunState, new_run_id
 from dsagent.evals.benchmarks import DEFAULT_DIR as BENCHMARK_DIR
 from dsagent.evals.benchmarks import load_manifest
 from dsagent.llm import LLMAdapter, load_llm_config
+from dsagent.tools.chat import WhatIfChange, what_if_problems
 from dsagent.tools.features import FeatureSpec
 
 logger = logging.getLogger("dsagent.service")
@@ -52,6 +56,8 @@ logger = logging.getLogger("dsagent.service")
 DEFAULT_EVALS_ROOT = Path("evals") / "results"
 STATUS_FILE = "status.json"
 UPLOADS_DIR = "_uploads"
+CHAT_DIR = "_chat"  # conversations that have not started a run yet
+DONE_REASONS = ("all runnable steps are done", WHATIF_FINISHED)
 
 # One-line cost / speed hints for the profile picker (the models themselves come from config/llm.yaml).
 PROFILE_HINTS: dict[str, str] = {
@@ -70,7 +76,7 @@ STAGES: list[tuple[str, str, tuple[str, ...], tuple[str, ...]]] = [
     ("audit", "Data Auditor", ("data_auditor",), ("profile", "quality")),
     ("review", "Principal: review", ("principal_review", "human_review"), ()),
     ("features", "Feature Engineer", ("feature_engineer",), ("features",)),
-    ("models", "Model Builder", ("model_builder",), ("modeling", "tuning")),
+    ("models", "Model Builder", ("model_builder",), ("cluster", "modeling", "tuning")),
     ("explain", "Explainer", ("explainer",), ("explain",)),
     ("critic", "Critic", ("critic",), ("critique",)),
     ("final", "Final evaluation", ("final_evaluation",), ("final_evaluation",)),
@@ -213,7 +219,7 @@ class BenchmarkInfo(_M):
     name: str
     path: str
     description: str
-    target: str
+    target: str | None  # None: a clustering benchmark
     task_type: str
     time_column: str | None
     n_rows: int
@@ -228,6 +234,11 @@ def list_benchmarks() -> list[BenchmarkInfo]:
     out = []
     for b in load_manifest(d).datasets:
         verb = "predict" if b.task_type != "regression" else "estimate"
+        goal = b.goal or (
+            "group the rows into segments"
+            if b.target is None
+            else f"{verb} {b.target} and tell me what drives it"
+        )
         out.append(
             BenchmarkInfo(
                 name=b.name,
@@ -237,7 +248,7 @@ def list_benchmarks() -> list[BenchmarkInfo]:
                 task_type=b.task_type,
                 time_column=b.time_column,
                 n_rows=b.n_rows,
-                suggested_goal=f"{verb} {b.target} and tell me what drives it",
+                suggested_goal=goal,
             )
         )
     return out
@@ -348,12 +359,14 @@ def start_run(
     enable_cache: bool | None = None,
     allow_concurrent: bool = False,
     review_decisions: bool = False,
+    task: str | None = None,
 ) -> str:
     """Start the agent graph in a background thread and return the run id immediately. The run is stored under
     the configured runs root (``configure(runs_root=...)`` / ``$DSAGENT_RUNS_DIR``).
 
     ``review_decisions``: pause after the Principal's review until a person approves / overrides the decisions
     (``get_review`` / ``submit_review``); the status is then ``awaiting_review``.
+    ``task="clustering"``: no target; group the rows into segments (also detected from the goal's words).
     ``llm`` (an adapter around a fake completion) and ``limits`` are for tests. One run at a time by default:
     this machine has two CPU threads to spare (``n_jobs=2``)."""
     path = Path(data_path)
@@ -361,6 +374,10 @@ def start_run(
         raise ServiceError(f"data file not found: {path}")
     if not goal or not goal.strip():
         raise ServiceError("please state a goal")
+    if task not in (None, "prediction", "clustering"):
+        raise ServiceError(f"unknown task {task!r}; use 'prediction' or 'clustering'")
+    if task == "clustering" and target:
+        raise ServiceError("clustering has no target column; leave the target empty")
     cfg = load_llm_config()
     if llm is None and profile not in cfg.profiles:
         raise ServiceError(f"unknown profile {profile!r}; known: {sorted(cfg.profiles)}")
@@ -399,6 +416,7 @@ def start_run(
             limits=limits,
             enable_cache=enable_cache,
             review_decisions=review_decisions,
+            task="clustering" if task == "clustering" else None,
         )
 
     _spawn(run_id, paths, go)
@@ -427,6 +445,219 @@ def _spawn(run_id: str, paths: RunPaths, go) -> None:
     with _JOBS_LOCK:
         _JOBS[run_id] = _Job(run_id=run_id, thread=thread)
     thread.start()
+
+
+# ======================================================================================================
+# what-if child runs and the chat (Phase 9)
+# ======================================================================================================
+@dataclass(frozen=True)
+class _Done:
+    paused: bool = False
+
+
+def start_what_if(parent_run_id: str, change: dict[str, Any] | WhatIfChange) -> str:
+    """Re-run a finished run's modeling (or clustering) steps with a change, as a new child run in the
+    background. The parent is only read. No LLM is involved."""
+    if parent_run_id.startswith("eval:"):
+        raise ServiceError("what-if runs can only be made from your own runs, not from eval runs")
+    try:
+        parsed = change if isinstance(change, WhatIfChange) else WhatIfChange.model_validate(change)
+    except ValueError as exc:
+        raise ServiceError(f"bad change: {exc}") from exc
+    paths = _paths(parent_run_id)
+    parent = _read_state(paths)
+    if parent is None or get_status(parent_run_id, tool_limit=0).state != "finished":
+        raise ServiceError("a what-if needs a finished run")
+    if problems := what_if_problems(parent, parsed):
+        raise ServiceError("; ".join(problems))
+    if busy := active_run():
+        raise ServiceError(f"run {busy} is still in progress; wait for it to finish")
+    root = runs_root()
+    run_id = new_run_id()
+    child = RunPaths.for_run(run_id, root).ensure()
+    status = _read_json(paths.dir / STATUS_FILE) or {}
+    _write_status(
+        child,
+        state="running",
+        run_id=run_id,
+        started_at=datetime.now(UTC).isoformat(),
+        profile=status.get("profile", ""),
+        goal=f"{parent.goal.text} (what-if: {parsed.describe()})",
+        data=status.get("data") or parent.dataset.filename,
+        target=parent.dataset.target,
+        parent_run_id=parent.run_id,
+    )
+
+    def go() -> _Done:
+        run_what_if(parent.run_id, parsed, runs_root=root, run_id=run_id)
+        return _Done()
+
+    _spawn(run_id, child, go)
+    return run_id
+
+
+_CHAT_LOCKS: dict[str, threading.Lock] = {}
+
+
+@dataclass
+class _ChatBackend:
+    """What the chat tools may start (``tools.chat.ChatBackend``)."""
+
+    profile: str
+    data_path: Path | None
+    time_column: str | None
+    review_decisions: bool
+    run_kwargs: dict[str, Any]
+
+    def start_run(self, *, goal: str, target: str | None, task: str, metric: str | None) -> str:
+        if self.data_path is None:
+            raise ServiceError("attach a data file first")
+        return start_run(
+            self.data_path,
+            goal,
+            target=target,
+            profile=self.profile,
+            task=task,
+            metric=metric,
+            time_column=self.time_column if task == "prediction" else None,
+            review_decisions=self.review_decisions,
+            **{"enable_cache": False, **self.run_kwargs},
+        )
+
+    def start_what_if(self, parent_run_id: str, change: WhatIfChange) -> str:
+        return start_what_if(parent_run_id, change)
+
+
+def _session_dir(session: str) -> Path:
+    if not session or session != Path(session).name or not session.startswith("sess-"):
+        raise ServiceError("unknown chat session")
+    return runs_root() / CHAT_DIR / session
+
+
+def _chat_disabled(profile: str | None, state: RunState | None) -> str | None:
+    cfg = load_llm_config()
+    if state is not None and state.mode == "autopilot":
+        return chat_agent.DISABLED_REASON
+    if profile and profile in cfg.profiles and cfg.profiles[profile].is_offline_recipe:
+        return chat_agent.DISABLED_REASON
+    return None
+
+
+def chat_view(
+    *, run_id: str | None = None, session: str | None = None, profile: str | None = None
+) -> dict[str, Any]:
+    """The conversation of a run (or of a not-yet-started session) and whether the chat is available."""
+    state = None
+    reason = None
+    messages: list[dict[str, Any]] = []
+    if run_id:
+        paths = _paths(run_id)
+        state = _read_state(paths)
+        if run_id.startswith("eval:"):
+            reason = "Chat is available for your own runs, not for evaluation runs."
+        home: Path | None = paths.dir
+        profile = profile or (_read_json(paths.dir / STATUS_FILE) or {}).get("profile")
+    else:
+        home = _session_dir(session) if session else None
+    if home is not None:
+        messages = [m.model_dump() for m in chat_agent.history(home)]
+    reason = reason or _chat_disabled(profile, state)
+    return {
+        "enabled": reason is None,
+        "reason": reason,
+        "run_id": run_id,
+        "session": session,
+        "messages": messages,
+    }
+
+
+def send_chat(
+    message: str,
+    *,
+    profile: str | None = None,
+    run_id: str | None = None,
+    session: str | None = None,
+    data_path: str | Path | None = None,
+    time_column: str | None = None,
+    review_decisions: bool = False,
+    llm: LLMAdapter | None = None,
+    run_kwargs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """One chat message -> one grounded reply (blocking; a few seconds). Give ``run_id`` to talk about a run,
+    or ``data_path`` (first message) / ``session`` (follow-ups) before there is one. When the reply starts a
+    run from a session, the conversation moves into that run's folder. ``llm`` / ``run_kwargs`` are
+    for tests."""
+    text = (message or "").strip()
+    if not text:
+        raise ServiceError("type a message first")
+    if len(text) > 1000:
+        raise ServiceError("that message is too long (1000 characters at most)")
+    _load_env()
+    root = runs_root()
+    info: dict[str, Any] = {}
+    state = None
+    if run_id:
+        if run_id.startswith("eval:"):
+            raise ServiceError("chat is available for your own runs, not for evaluation runs")
+        paths = _paths(run_id)
+        state = _read_state(paths)
+        if state is None:
+            raise ServiceError("this run has not saved anything yet; try again in a moment")
+        home = paths.dir
+        status = _read_json(paths.dir / STATUS_FILE) or {}
+        profile = profile or status.get("profile")
+    else:
+        if session is None:
+            session = f"sess-{uuid.uuid4().hex[:12]}"
+        home = _session_dir(session)
+        info = _read_json(home / "session.json") or {}
+        if data_path is not None:
+            info |= {"data_path": str(data_path), "time_column": time_column}
+        profile = profile or info.get("profile")
+    cfg = load_llm_config()
+    profile = profile or cfg.active_profile
+    if profile not in cfg.profiles:
+        raise ServiceError(f"unknown profile {profile!r}; known: {sorted(cfg.profiles)}")
+    if reason := _chat_disabled(profile, state):
+        raise ServiceError(reason)
+    if not run_id:
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "session.json").write_text(json.dumps(info | {"profile": profile}), encoding="utf-8")
+
+    stored = info.get("data_path")
+    backend = _ChatBackend(
+        profile=profile,
+        data_path=Path(stored) if stored else None,
+        time_column=info.get("time_column"),
+        review_decisions=review_decisions,
+        run_kwargs=run_kwargs or {},
+    )
+    lock = _CHAT_LOCKS.setdefault(str(home), threading.Lock())
+    if not lock.acquire(blocking=False):
+        raise ServiceError("a reply is still in progress")
+    try:
+        answer = chat_agent.chat_turn(
+            home,
+            text,
+            llm=llm or make_llm(profile, run_id=run_id or session, enable_cache=False),
+            runs_root=root,
+            run_id=state.run_id if state else None,
+            data_path=Path(stored) if stored and not run_id else None,
+            backend=backend,
+        )
+    except chat_agent.ChatDisabled as exc:
+        raise ServiceError(str(exc)) from exc
+    finally:
+        lock.release()
+    started = next((a for a in answer.actions if a["type"] == "run_started"), None)
+    if started and not run_id:
+        chat_agent.move_conversation(home, RunPaths.for_run(started["run_id"], root).dir)
+    return {
+        "session": session,
+        "run_id": run_id,
+        "started_run": started["run_id"] if started else None,
+        "message": answer.model_dump(),
+    }
 
 
 # ======================================================================================================
@@ -617,7 +848,7 @@ def _stage_statuses(trace: list[dict[str, Any]], state: RunState | None, finishe
             status = "skipped" if finished else "pending"
         if status in ("done", "running") and set(kinds) & failed_kinds:
             status = "failed"
-        if sid == "plan" and finished and n_end == 0:
+        if sid == "plan" and finished and n_end == 0 and not (state and state.parent_run_id):
             status = "failed"
         out.append(
             StageStatus(id=sid, label=label, status=status, seconds=round(secs.get(sid, 0.0), 1), runs=n_end)
@@ -685,7 +916,7 @@ def get_status(run_id: str, *, tool_limit: int = 60) -> RunStatus:
         st = "awaiting_review"  # paused for a person; the checkpoint on disk survives restarts
     elif raw_state == "running":
         st = "interrupted"  # the process that was running it is gone
-    elif state is not None and state.stop_reason and state.stop_reason != "all runnable steps are done":
+    elif state is not None and state.stop_reason and state.stop_reason not in DONE_REASONS:
         st = "stopped"
     else:
         st = "finished"
@@ -828,6 +1059,9 @@ class RunResults(_M):
     critic: dict[str, Any]
     report: dict[str, Any]
     logs: dict[str, Any]
+    clustering: dict[str, Any] | None = None  # set for a clustering run
+    whatif: dict[str, Any] | None = None  # set for a what-if child run
+    what_ifs: list[dict[str, str]] = Field(default_factory=list)  # the children of this run
 
 
 class _Outputs:
@@ -1018,6 +1252,15 @@ def load_results(run_id: str) -> RunResults:
         summary = _resolve(resolver, inp.get("executive_summary"))
         limitations = _resolve(resolver, inp.get("limitations")) or None
         steps = [_resolve(resolver, s) for s in inp.get("next_steps") or []]
+
+    if state.parent_run_id:  # a what-if writes no report: say what it is, without numbers
+        summary = (
+            f"This is a what-if of an earlier run: {state.whatif}. The models were compared "
+            f"by cross-validation on "
+            "the training data only; the held-out test split was not read. To see the "
+            "difference, open the original "
+            "run and ask its chat to compare them."
+        )
 
     # ---- findings / decisions ----
     findings = [
@@ -1218,6 +1461,7 @@ def load_results(run_id: str) -> RunResults:
     after = [o for o in leak_runs if is_after(o)]
     for tool_name, label in (
         ("verify_numbers", "Number verification"),
+        ("cluster_checklist", "Clustering"),
         ("leakage_checklist", "Leakage"),
         ("methodology_checklist", "Methodology"),
     ):
@@ -1340,7 +1584,85 @@ def load_results(run_id: str) -> RunResults:
         critic=critic,
         report=report,
         logs=logs,
+        clustering=_clustering_results(state, outs, resolver),
+        whatif=(
+            {"parent_run_id": state.parent_run_id, "change": state.whatif} if state.parent_run_id else None
+        ),
+        what_ifs=_children(paths, state.run_id) if not run_id.startswith("eval:") else [],
     )
+
+
+def _children(paths: RunPaths, run_id: str) -> list[dict[str, str]]:
+    """The what-if runs made from this run, oldest first."""
+    found = []
+    for d in paths.root.iterdir():
+        if not d.is_dir() or d.name.startswith("_"):
+            continue
+        doc = _read_json(d / "state.json")
+        if doc and doc.get("parent_run_id") == run_id:
+            found.append((doc.get("created_at", ""), {"run_id": d.name, "change": doc.get("whatif") or ""}))
+    return [x for _, x in sorted(found, key=lambda t: t[0])]
+
+
+def _clustering_results(state: RunState, outs: _Outputs, resolver: RefResolver) -> dict[str, Any] | None:
+    """Everything the clustering layout shows, copied from the clustering tools' saved outputs."""
+    if not state.is_clustering:
+        return None
+    c = state.clustering
+
+    def output(output_id: str | None) -> dict[str, Any]:
+        doc = outs.doc(output_id) if output_id else None
+        return (doc or {}).get("output") or {}
+
+    rec = output(c.recommend_output_id if c else None)
+    scores = output(c.choose_k_output_id if c else None)
+    prep = output(c.preprocess_output_id if c else None)
+    prof = output(c.profile_output_id if c else None)
+    hdb = output(c.hdbscan_output_id if c else None)
+
+    def chart(tool_name: str) -> dict[str, Any] | None:
+        got = outs.last(tool_name)
+        return _fig(got[2]) if got else None
+
+    names = {s.cluster: s for s in state.segments}
+    segments = []
+    for p in prof.get("clusters", []):
+        s = names.get(p["cluster"])
+        segments.append(
+            {
+                "cluster": p["cluster"],
+                "name": s.name if s else f"Segment {p['cluster']}",
+                "description": _resolve(resolver, s.description) if s else "",
+                "size": p["size"],
+                "share": p["share"],
+                "headline": p.get("headline", ""),
+                "distinguishing": p.get("distinguishing", []),
+                "numeric": p.get("numeric", []),
+                "categories": p.get("categories", []),
+            }
+        )
+    return {
+        "done": c is not None,
+        "meaningful": c.meaningful if c else None,
+        "k": c.k if c else None,
+        "algorithm": c.algorithm if c else None,
+        "algorithm_name": rec.get("algorithm_name"),
+        "verdict": rec.get("verdict"),
+        "reason": rec.get("reason"),
+        "silhouette": rec.get("silhouette"),
+        "null_silhouette": rec.get("null_silhouette"),
+        "stability": rec.get("stability"),
+        "best_stability_any": rec.get("best_stability_any"),
+        "columns_used": prep.get("input_columns") or prof.get("columns") or [],
+        "preprocess_summary": prep.get("summary"),
+        "n_rows": scores.get("n_rows"),
+        "k_rows": scores.get("rows", []),
+        "segments": segments,
+        "k_figure": chart("k_selection_chart"),
+        "scatter_figure": chart("cluster_scatter"),
+        "heatmap_figure": chart("profile_heatmap"),
+        "hdbscan_summary": hdb.get("summary"),
+    }
 
 
 # ======================================================================================================
@@ -1446,7 +1768,7 @@ def _summarize(root: Path, rid: str, source: str) -> RunSummary | None:
         state = status["state"]
     elif status.get("state") == "running":
         state = "interrupted"
-    elif stop and stop != "all runnable steps are done":
+    elif stop and stop not in DONE_REASONS:
         state = "stopped"
     else:
         state = "finished"
@@ -1565,8 +1887,11 @@ __all__ = [
     "scored_file",
     "results_version",
     "chart_palette",
+    "chat_view",
     "save_upload",
+    "send_chat",
     "start_run",
+    "start_what_if",
     "submit_review",
     "wait",
 ]

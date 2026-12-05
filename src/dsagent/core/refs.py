@@ -149,7 +149,10 @@ def format_with(value: Any, fmt: str | None) -> str:
         return f"{value * 100:.1f}%"
     if fmt == "int":
         return f"{round(value):d}"
-    return f"{value:.2f}"
+    text = f"{value:.2f}"
+    if value and float(text) == 0:  # a small non-zero number must not read as nothing (e.g. a standard error)
+        return f"{value:.2g}"
+    return text
 
 
 class RefResolver:

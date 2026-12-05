@@ -29,7 +29,7 @@ def main() -> int:
         generate_all(DEFAULT_DIR)
     manifest = load_manifest(DEFAULT_DIR)
     if args.list:
-        for d in manifest.datasets:
+        for d in manifest.prediction():
             print(f"{d.name:20s} {d.task_type:11s} {d.description}")
         return 0
 

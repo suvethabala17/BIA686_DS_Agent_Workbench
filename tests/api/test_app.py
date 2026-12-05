@@ -81,7 +81,8 @@ def strict(resp):
 def test_datasets_and_profiles(client):
     names = {b["name"] for b in strict(client.get("/api/datasets"))}
     assert {"leaky_churn", "clean_housing", "temporal_default"} <= names
-    assert all(b["suggested_goal"] and b["target"] for b in client.get("/api/datasets").json())
+    for b in client.get("/api/datasets").json():  # a clustering sample is the only kind without a target
+        assert b["suggested_goal"] and (b["target"] is None) == (b["task_type"] == "clustering")
     profs = client.get("/api/profiles").json()
     assert [p["name"] for p in profs] == ["autopilot", "claude_dev", "claude", "backup", "dev"]
     assert all("hint" in p and "key_set" in p for p in profs)

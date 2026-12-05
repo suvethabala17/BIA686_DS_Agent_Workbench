@@ -22,6 +22,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from dsagent.agents.auditor import prose_problems
+from dsagent.agents.clustering import CLUSTER_CRITIC_SPEC, cluster_checklists, cluster_critic_task
 from dsagent.agents.common import (
     NUMBER_RULES,
     FindingDraft,
@@ -41,12 +42,13 @@ from dsagent.core.state import PlanStep, RunState, StepKind
 logger = logging.getLogger("dsagent.agents.critic")
 
 CRITIC_TOOLS: tuple[str, ...] = (
+    "cluster_checklist",
     "verify_numbers",
     "leakage_checklist",
     "methodology_checklist",
     "overfit_gap",
 )
-REOPENABLE: tuple[StepKind, ...] = (StepKind.features, StepKind.modeling, StepKind.explain)
+REOPENABLE: tuple[StepKind, ...] = (StepKind.features, StepKind.cluster, StepKind.modeling, StepKind.explain)
 
 SYSTEM_PROMPT = f"""You are the Critic of a data-science workbench: an adversarial reviewer. Three \
 deterministic checklists (number verification, leakage, methodology) have already been run by tools; you \
@@ -69,7 +71,7 @@ class CriticVerdict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     verdict: Literal["sign_off", "reopen", "block"]
-    reopen_step: Literal["features", "modeling", "explain"] | None = Field(
+    reopen_step: Literal["features", "cluster", "modeling", "explain"] | None = Field(
         None, description="Required for reopen: the earlier step to send back."
     )
     reason: str = Field(
@@ -160,7 +162,9 @@ def make_validator(state: RunState, ctx: ToolContext, results, resolver: RefReso
         if goal is not None:
             oid = goal[0]
             cites = any(
-                ev.output_id == oid and "goal_targets_met" in ev.field for f in v.findings for ev in f.evidence
+                ev.output_id == oid and "goal_targets_met" in ev.field
+                for f in v.findings
+                for ev in f.evidence
             )
             if not cites:
                 problems.append(
@@ -178,7 +182,11 @@ def make_validator(state: RunState, ctx: ToolContext, results, resolver: RefReso
                 problems.append("no reopen is left in this run: sign off or block")
             kinds = {s.kind.value for s in state.plan.steps} if state.plan else set()
             if v.reopen_step is None:
-                problems.append("reopen needs reopen_step (features, modeling or explain)")
+                problems.append(
+                    "reopen needs reopen_step (cluster or explain)"
+                    if state.is_clustering
+                    else "reopen needs reopen_step (features, modeling or explain)"
+                )
             elif v.reopen_step not in kinds:
                 problems.append(f"the plan has no {v.reopen_step} step to reopen")
         if v.verdict in ("reopen", "block") and not v.reason.strip():
@@ -196,7 +204,8 @@ def run_critique_step(
     if ctx.paths is None:
         raise ValueError("The Critic needs a persisted run.")
     state.critic_signoff = False
-    results = run_checklists(ctx)
+    clustering = state.is_clustering
+    results = cluster_checklists(ctx) if clustering else run_checklists(ctx)
     resolver = RefResolver(ctx.paths, state)
     submission = Submission(
         name="submit_critique",
@@ -205,9 +214,9 @@ def run_critique_step(
         validate=make_validator(state, ctx, results, resolver),
     )
     res = runtime.run_turn(
-        CRITIC_SPEC,
+        CLUSTER_CRITIC_SPEC if clustering else CRITIC_SPEC,
         step=step.id,
-        task=critic_task(state, results),
+        task=cluster_critic_task(state, results) if clustering else critic_task(state, results),
         ctx=ctx,
         submission=submission,
         tools=(),

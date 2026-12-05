@@ -20,12 +20,15 @@ def _df(bench_dir, manifest, name) -> pl.DataFrame:
 
 
 def test_at_least_six_datasets_one_control_and_one_manifest(bench_dir, manifest):
-    assert len(manifest.datasets) >= 6 and len(manifest.datasets) == len(GENERATORS)
+    prediction = manifest.prediction()
+    assert len(prediction) >= 6 and len(prediction) == len(GENERATORS)
+    assert len(manifest.clustering()) == 3
+    assert len(manifest.datasets) == len(GENERATORS) + len(manifest.clustering())
     assert (bench_dir / "manifest.json").exists()
     controls = [d for d in manifest.datasets if d.clean_control]
     assert [d.name for d in controls] == ["clean_housing"] and controls[0].planted == []
     assert controls[0].task_type == "regression"
-    for d in manifest.datasets:
+    for d in prediction:
         assert (bench_dir / d.file).exists()
         assert d.planted or d.clean_control  # every non-control dataset plants at least one problem
 
@@ -62,7 +65,10 @@ def test_every_planted_column_and_target_exists_in_the_file(bench_dir, manifest)
     for spec in manifest.datasets:
         df = _df(bench_dir, manifest, spec.name)
         assert df.height == spec.n_rows, spec.name
-        assert spec.target in df.columns
+        if spec.task_type == "clustering":
+            assert spec.target is None and (bench_dir / spec.labels_file).exists()
+        else:
+            assert spec.target in df.columns
         if spec.time_column:
             assert spec.time_column in df.columns
         for prob in spec.planted:

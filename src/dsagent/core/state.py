@@ -25,7 +25,7 @@ from dsagent.core.paths import RunPaths
 Severity = Literal["info", "low", "medium", "high", "critical"]
 SEVERITY_ORDER: dict[str, int] = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 SemanticType = Literal["numeric", "categorical", "boolean", "datetime", "text", "id_like", "unknown"]
-TaskType = Literal["binary", "multiclass", "regression"]
+TaskType = Literal["binary", "multiclass", "regression", "clustering"]
 
 
 def utcnow() -> datetime:
@@ -86,6 +86,8 @@ class DatasetMeta(_Model):
     split: SplitInfo | None = None
     coercions: list[ColumnCoercion] = Field(default_factory=list)  # text columns repaired at upload
     na_tokens_replaced: dict[str, int] = Field(default_factory=dict)  # column -> blank/"N/A"/"?" cells nulled
+    # clustering only: hash of the saved frame. There is no target, so no held-out split: every row is used.
+    unsplit_sha256: str | None = None
 
 
 class GoalTarget(_Model):
@@ -119,6 +121,7 @@ class StepKind(StrEnum):
     profile = "profile"
     quality = "quality"
     features = "features"
+    cluster = "cluster"  # clustering runs only: choose k, fit, profile
     modeling = "modeling"
     tuning = "tuning"
     explain = "explain"
@@ -215,6 +218,28 @@ class Experiment(_Model):
     selected: bool = False  # the model carried forward (best by CV, one-standard-error rule)
 
 
+class SegmentName(_Model):
+    """The Explainer's plain-language name for one cluster. Numbers in ``description`` are placeholders."""
+
+    cluster: int
+    name: str
+    description: str
+    evidence: list[EvidenceRef] = Field(default_factory=list)
+
+
+class ClusteringResult(_Model):
+    """What the clustering step decided, copied from ``recommend_k`` (never from LLM text)."""
+
+    meaningful: bool  # False: no meaningful cluster structure was found
+    k: int | None = None
+    algorithm: Literal["kmeans", "gmm"] | None = None
+    choose_k_output_id: str
+    recommend_output_id: str
+    preprocess_output_id: str
+    profile_output_id: str | None = None
+    hdbscan_output_id: str | None = None
+
+
 class Reopen(_Model):
     """One step the Critic sent back, with the reason (bounded by ``limits.agents.max_reopens``)."""
 
@@ -268,16 +293,24 @@ class RunState(_Model):
     best_experiment_id: str | None = None
     feature_spec: dict[str, Any] | None = None  # the chosen FeatureSpec (JSON); core never imports tools
     critic_signoff: bool = False
+    clustering: ClusteringResult | None = None
+    segments: list[SegmentName] = Field(default_factory=list)
+    parent_run_id: str | None = None  # set on a what-if child run; the parent is never modified
+    whatif: str | None = None  # plain-words description of the change a child run makes
     reopens: list[Reopen] = Field(default_factory=list)  # steps the Critic sent back (max_reopens)
     llm_usage: dict[str, Any] | None = None  # UsageSummary.model_dump() from dsagent.llm
     limits: RunLimits
+
+    @property
+    def is_clustering(self) -> bool:
+        return self.dataset.task_type == "clustering"
 
     def pass_start(self) -> int:
         """Index in ``tool_calls`` where the current model-building pass begins: 0, or just after the Critic's
         last reopen of ``features`` or ``modeling`` (the steps that redo the model comparison and tuning).
         Modeling and tuning work before that point is superseded; tuning budgets, and the tuning evidence
         shown in the report, count only the current pass. Reopening ``explain`` does not redo any modeling."""
-        redo = [r for r in self.reopens if r.kind in (StepKind.features, StepKind.modeling)]
+        redo = [r for r in self.reopens if r.kind in (StepKind.features, StepKind.cluster, StepKind.modeling)]
         return redo[-1].tool_call_index if redo else 0
 
     def excluded_columns(self) -> list[str]:

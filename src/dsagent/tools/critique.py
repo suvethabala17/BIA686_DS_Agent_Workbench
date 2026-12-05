@@ -32,6 +32,7 @@ from dsagent.core.outputs import ToolInput, ToolOutput, load_output, tool
 from dsagent.core.paths import RunPaths
 from dsagent.core.refs import RefError, RefResolver, find_bare_numbers
 from dsagent.core.state import Experiment, RunState
+from dsagent.tools.clustering import GIANT_CLUSTER_SHARE, MIN_EXCESS, STABILITY_THRESHOLD, pick_clustering
 from dsagent.tools.common import Row
 from dsagent.tools.features import FeatureSpec, FeatureSpecError, spec_input_columns, with_exclusions
 from dsagent.tools.modeling import COMPLEXITY
@@ -94,6 +95,14 @@ def names_for_run(state: RunState, paths: RunPaths) -> list[str]:
     """Names that may appear in prose even when they contain digits: dataset columns plus the feature names
     seen in ``build_pipeline`` / ``shap_global`` outputs of this run."""
     names: list[str] = [c.name for c in state.dataset.columns]
+    for rec in state.tool_calls:  # category values may be quoted in segment descriptions, even with digits
+        if rec.ok and rec.tool == "cluster_profiles":
+            try:
+                prof = load_output(paths, rec.output_id).get("output") or {}
+            except FileNotFoundError:
+                continue
+            names += [str(r["value"]) for c in prof.get("clusters", []) for r in c["categories"]]
+    names += [s.name for s in state.segments]
     for rec in state.tool_calls:
         if not rec.ok or rec.tool not in ("build_pipeline", "shap_global"):
             continue
@@ -167,6 +176,11 @@ def verify_numbers(ctx: ToolContext, inp: VerifyNumbersInput) -> VerifyNumbersOu
             for p in text(f"{d.id} rationale", d.rationale):
                 (bare_numbers if "bare number" in p else unresolved).append(p)
         bad_evidence += evidence(d.id, d.evidence)
+    for seg in state.segments:
+        for label, value in (("name", seg.name), ("description", seg.description)):
+            for p in text(f"segment {seg.cluster} {label}", value):
+                (bare_numbers if "bare number" in p else unresolved).append(p)
+        bad_evidence += evidence(f"segment {seg.cluster}", seg.evidence)
     plan_problems: list[str] = []
     if inp.include_plan_text and state.plan is not None:
         for s in state.plan.steps:
@@ -922,3 +936,121 @@ def goal_target_status(state: RunState, paths: RunPaths, ref: str | None = None)
             )
         )
     return rows
+
+
+# ======================================================================================================
+# cluster_checklist
+# ======================================================================================================
+class ClusterChecklistInput(ToolInput):
+    pass
+
+
+@tool()
+def cluster_checklist(ctx: ToolContext, inp: ClusterChecklistInput) -> ChecklistOutput:
+    """Checks for a clustering run: scaling applied, identifiers / constants / excluded columns left out, k
+    chosen by the rule, clusters stable and better than structure-free data, no single giant cluster."""
+    state, _ = _need_run(ctx, "cluster_checklist")
+    assert ctx.paths is not None
+    res = state.clustering
+    if res is None:
+        raise RuntimeError("cluster_checklist needs a finished clustering step.")
+    prep = load_output(ctx.paths, res.preprocess_output_id)["output"]
+    scores = load_output(ctx.paths, res.choose_k_output_id)["output"]
+    rec = load_output(ctx.paths, res.recommend_output_id)["output"]
+    used = prep["input_columns"]
+    checks = [
+        Check(
+            id="scaling_applied",
+            title="Numbers were standardized and categories encoded before measuring distance",
+            passed=bool(prep["scaled"]),
+            critical=True,
+            detail=prep["summary"],
+        )
+    ]
+    meta = {c.name: c for c in state.dataset.columns}
+    banned = set(state.excluded_columns()) | {
+        c.name for c in state.dataset.columns if c.semantic_type == "id_like" or c.n_unique < 2
+    }
+    banned -= set(state.overridden_columns())
+    bad = sorted(set(used) & banned)
+    checks.append(
+        Check(
+            id="ids_and_constants_excluded",
+            title="Identifiers, constants and excluded columns are not used",
+            passed=not bad and all(c in meta for c in used),
+            critical=True,
+            detail=f"The clustering reads {len(used)} column(s); none is an identifier, a constant or excluded."
+            if not bad
+            else f"The clustering reads column(s) it must not: {', '.join(bad)}.",
+        )
+    )
+    algo, chosen, _ = pick_clustering(
+        scores["rows"],
+        tolerance=rec["tolerance"],
+        stability_threshold=rec["stability_threshold"],
+        min_excess=rec["min_excess"],
+        min_silhouette=rec["min_silhouette"],
+    )
+    want = None if chosen is None else int(chosen["k"])
+    followed = res.k == want and res.k == rec["k"] and (res.k is None or res.algorithm == algo)
+    followed = (
+        followed and rec["stability_threshold"] >= STABILITY_THRESHOLD and rec["min_excess"] >= MIN_EXCESS
+    )
+    checks.append(
+        Check(
+            id="k_chosen_by_rule",
+            title="The number of clusters follows the recommendation rule",
+            passed=followed,
+            critical=True,
+            detail=(
+                "The rule finds no meaningful clusters, and none are reported."
+                if want is None
+                else f"The rule picks k = {want} ({algo}) and the run uses it."
+            )
+            if followed
+            else f"The run uses k = {res.k} but the rule (with the standard thresholds) picks {want}.",
+        )
+    )
+    if res.meaningful:
+        checks.append(
+            Check(
+                id="stability_above_threshold",
+                title="The clusters are stable when the data is resampled",
+                passed=rec["stability"] >= STABILITY_THRESHOLD,
+                critical=True,
+                detail=f"Stability (mean adjusted Rand index) {rec['stability']:.2f}; required {STABILITY_THRESHOLD:.2f}.",
+            )
+        )
+        checks.append(
+            Check(
+                id="better_than_no_structure",
+                title="The clusters are better separated than structure-free data",
+                passed=rec["excess"] >= MIN_EXCESS,
+                critical=True,
+                detail=f"Silhouette {rec['silhouette']:.2f} against {rec['null_silhouette']:.2f} for "
+                f"structure-free data; required margin {MIN_EXCESS:.2f}.",
+            )
+        )
+        fit = load_output(ctx.paths, res.profile_output_id)["output"]
+        shares = [c["share"] for c in fit["clusters"]]
+        checks.append(
+            Check(
+                id="no_giant_cluster",
+                title="No single cluster holds most of the rows",
+                passed=max(shares) <= GIANT_CLUSTER_SHARE,
+                critical=False,
+                detail=f"The largest cluster holds {max(shares):.0%} of the rows, the smallest {min(shares):.0%}.",
+            )
+        )
+        silhouette_ok = rec["silhouette"] >= 0.35
+        checks.append(
+            Check(
+                id="clearly_separated",
+                title="The clusters are clearly separated (not just overlapping regions)",
+                passed=silhouette_ok,
+                critical=False,
+                detail=f"Silhouette {rec['silhouette']:.2f}."
+                + ("" if silhouette_ok else " The segments overlap: many rows sit between them."),
+            )
+        )
+    return ChecklistOutput(**_finish("Clustering checklist", checks))

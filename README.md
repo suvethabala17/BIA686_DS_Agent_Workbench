@@ -27,6 +27,13 @@ code checks every reference.
 - **Made for a first visit.** The dashboard opens on a welcome screen, then walks through one step at a time:
   upload, check the preview, say the goal, pick the target, choose the mode, run. Results start as a short summary
   with the top drivers and the key decisions; *Show full analysis* opens everything else.
+- **Chat with it** (AI agents mode). "Here's my data, predict which customers will cancel": it asks if the target
+  is unclear, starts the run, then answers from the tool outputs. Every number in an answer is a chip that opens its
+  evidence. "What happens without that column?" starts a new what-if run; the original is never changed. The chat
+  cannot lift a leakage exclusion or read the held-out data, and it is off in Autopilot mode.
+- **Segments when there is no target.** "Group my customers into segments" clusters the rows, chooses the number of
+  groups by a fixed rule (separation against structure-free data, and stability under resampling), names and profiles
+  each segment, and says plainly when there are no real groups. New rows can be assigned to the saved segments.
 - **You stay in charge.** With *Let me check which columns get excluded* ticked (the default), the run pauses after the
   audit so you can approve or override every exclusion before any model is trained. The pause is saved to disk,
   so a restart loses nothing.
@@ -47,6 +54,10 @@ code checks every reference.
 | ![The run paused for review](docs/img/review_pending_telco.png) | ![Override with a typed reason](docs/img/review_override.png) |
 | **The override is flagged in red in the report** | **Score new data with the saved model** |
 | ![Red override alert in the report](docs/img/report_override_alert.png) | ![Predictions with SHAP reasons per row](docs/img/score_new_data.png) |
+| **Chat: every number is a chip that opens its evidence** | **Segment map and profiles** |
+| ![Chat describing segments with reference chips](docs/img/chat_segments.png) | ![Scatter and profile heatmap of four segments](docs/img/clustering_profiles.png) |
+| **Uniform noise: "no meaningful segments"** | |
+| ![The no-structure result](docs/img/clustering_noise.png) | |
 
 The override example is a demo on the synthetic `leaky_churn` benchmark, whose `churn_risk_score` column is a
 planted leak. Keeping it shows what an override looks like; it is not a recommendation.
@@ -158,6 +169,18 @@ Critic signed off on every run, and every held-out score was within two fold sta
 $0.018 and 2.8 minutes per run. On the leaky datasets the naive baseline reports a CV score about 0.31 higher
 than the honest pipeline, all of it from the leak.
 
+**Clustering benchmarks with known structure** (`evals/results/phase9-clustering/clustering.md`). ARI is the
+adjusted Rand index against the planted labels (1.0 is a perfect match):
+
+| Dataset | True k | Autopilot: k / ARI | `claude_dev`: k / ARI | `claude_dev` cost |
+|---|---|---|---|---|
+| 4 well-separated customer segments | 4 | 4 / 1.000 | 4 / 1.000 | $0.014 |
+| 3 overlapping segments | 3 | 3 / 0.904 | 3 / 0.904 | $0.009 |
+| Uniform noise | none | "no meaningful clusters" | "no meaningful clusters" | $0.009 |
+
+The two modes pick the same clusters because the number of groups is chosen by code; the AI agents add the
+segment names and descriptions.
+
 ## Development
 
 ```powershell
@@ -167,6 +190,7 @@ uv run pytest -m slow         # slower end-to-end tests
 uv run ruff check .           # lint
 uv run python scripts/run_real_data.py   # the real-data benchmark (uses your API key, about $0.10)
 uv run python scripts/run_evals.py --help  # the synthetic-benchmark eval harness
+uv run python scripts/run_cluster_evals.py # clustering benchmarks, autopilot + claude_dev (about $0.05)
 ```
 
 CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs ruff and the fast tests on every push, with no
@@ -179,8 +203,10 @@ vendored JS so it works offline). Model and run settings live in `config/llm.yam
 
 ## Limitations
 
-- **Tabular, supervised, one table.** Binary, multiclass and regression only. No joins, no time-series
-  forecasting, no text or image features (free-text columns are skipped).
+- **Tabular, one table.** Binary, multiclass, regression and clustering. No joins, no time-series forecasting, no
+  text or image features (free-text columns are skipped).
+- **Segments are descriptions, not facts.** Clustering has no held-out test. The rule is conservative about noise,
+  but on overlapping groups the right number is a judgement; check the segments against what you know.
 - **Laptop-sized.** Above 100k rows the data is sampled (seeded, stratified). CPU only, 2 threads, at most 30
   Optuna trials.
 - **Semantic leaks rest on judgement.** The code-enforced guard catches leaks that tools can measure (a

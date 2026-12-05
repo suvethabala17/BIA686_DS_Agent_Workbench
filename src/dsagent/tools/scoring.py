@@ -59,7 +59,15 @@ SCORING_DIR = "scoring"
 MAX_SCORE_ROWS = 100_000
 MAX_EXPLAIN_ROWS = 200
 # modules a saved model may contain types from; anything else makes loading refuse (skops "trusted" list)
-TRUSTED_MODULE_PREFIXES = ("sklearn.", "numpy.", "scipy.", "lightgbm.", "xgboost.", "dsagent.tools.features.")
+TRUSTED_MODULE_PREFIXES = (
+    "sklearn.",
+    "numpy.",
+    "scipy.",
+    "lightgbm.",
+    "xgboost.",
+    "dsagent.tools.features.",
+    "dsagent.tools.clustering.",
+)
 TRUSTED_EXACT = {"builtins.slice", "collections.OrderedDict", "collections.defaultdict"}
 
 
@@ -108,6 +116,10 @@ class ModelCard(_M):
     train_split_sha256: str
     final_eval_output_id: str
     linear_background: list[float] | None = None  # linear models: mean transformed train row (exact SHAP)
+    # clustering models: the segment names (largest first) and how far from its centre a typical row lies
+    segment_names: list[str] = Field(default_factory=list)
+    n_segments: int | None = None
+    far_distance: float | None = None  # 99th percentile of the distance to the assigned centre at training
     skops_types: list[str] = Field(default_factory=list)
     versions: dict[str, str] = Field(default_factory=dict)
 
@@ -269,6 +281,99 @@ def save_final_model(ctx: ToolContext, inp: SaveModelInput) -> SaveModelOutput:
 
 
 # ======================================================================================================
+# save_cluster_model (tool)
+# ======================================================================================================
+class SaveClusterModelInput(ToolInput):
+    recommend_ref: str = Field(description="Output id of recommend_k (clusters must have been found).")
+
+
+class SaveClusterModelOutput(ToolOutput):
+    model_path: str
+    card_path: str
+    family: str
+    n_segments: int
+    n_features_in: int
+    size_kb: float
+
+
+@tool()
+def save_cluster_model(ctx: ToolContext, inp: SaveClusterModelInput) -> SaveClusterModelOutput:
+    """Save the preprocessing plus the chosen clustering (skops) and its model card, so new rows can be assigned
+    to the nearest segment. Refit deterministically from the run's data and seed."""
+    import skops.io as sio
+    from sklearn.pipeline import Pipeline
+
+    from dsagent.tools.clustering import fit_model, load_cluster_output, prepare_matrix
+
+    state, paths = ctx.state, ctx.paths
+    if state is None or paths is None:
+        raise RuntimeError("save_cluster_model needs a persisted run.")
+    rec = load_cluster_output(ctx, inp.recommend_ref, "recommend_k")
+    if not rec["meaningful"]:
+        raise ValueError("No meaningful clusters were found, so there is no model to save.")
+    prep = prepare_matrix(ctx)
+    model, _ = fit_model(prep.Z, rec["algorithm"], rec["k"], ctx.seed)
+    far = None
+    if rec["algorithm"] == "kmeans":
+        far = float(np.percentile(model.transform(prep.Z).min(axis=1), 99))
+    full = Pipeline([("features", prep.pipe), ("model", model)])
+    meta = {c.name: c for c in ctx.columns}
+    out_dir = paths.dir / MODEL_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    blob = sio.dumps(full)
+    (out_dir / PIPELINE_FILE).write_bytes(blob)
+    card = ModelCard(
+        run_id=state.run_id,
+        created_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        target="segment",
+        task_type="clustering",
+        family=rec["algorithm"],
+        params={"k": rec["k"]},
+        feature_spec={},
+        features=[
+            CardFeature(name=c, semantic_type=meta[c].semantic_type, dtype=meta[c].dtype) for c in prep.inputs
+        ],
+        output_features=feature_names(prep.pipe),
+        excluded=_exclusions(ctx, prep.skipped, []),
+        coercions=list(state.dataset.coercions),
+        metric="silhouette",
+        higher_is_better=True,
+        cv_mean=rec["silhouette"],
+        cv_std=None,
+        test_score=None,
+        n_train=int(prep.Z.shape[0]),
+        n_test=0,
+        training_data_sha256=state.dataset.sha256,
+        train_split_sha256=state.dataset.unsplit_sha256 or "",
+        final_eval_output_id=inp.recommend_ref,
+        segment_names=[f"Segment {i + 1}" for i in range(rec["k"])],
+        n_segments=rec["k"],
+        far_distance=far,
+        skops_types=sorted(sio.get_untrusted_types(data=blob)),
+        versions=_versions(),
+    )
+    (out_dir / CARD_FILE).write_text(card.model_dump_json(indent=1), encoding="utf-8")
+    kb = round(len(blob) / 1024, 1)
+    return SaveClusterModelOutput(
+        summary=f"Saved the {rec['algorithm']} clustering with {rec['k']} segments ({len(prep.inputs)} input "
+        f"columns, {kb} KB) and its model card.",
+        model_path=f"{MODEL_DIR}/{PIPELINE_FILE}",
+        card_path=f"{MODEL_DIR}/{CARD_FILE}",
+        family=rec["algorithm"],
+        n_segments=rec["k"],
+        n_features_in=len(prep.inputs),
+        size_kb=kb,
+    )
+
+
+def name_segments(model_dir: str | Path, names: dict[int, str]) -> None:
+    """Copy the segment names of a finished run into its saved card (text only; the model is unchanged)."""
+    card = load_card(model_dir)
+    card.segment_names = [names.get(i + 1, f"Segment {i + 1}") for i in range(card.n_segments or 0)]
+    (Path(model_dir) / CARD_FILE).write_text(card.model_dump_json(indent=1), encoding="utf-8")
+
+
+# ======================================================================================================
 # loading a saved model
 # ======================================================================================================
 class ScoringError(ValueError):
@@ -322,6 +427,8 @@ class ScoredRow(Row):
     prediction: str | float  # class name, or the predicted value
     probability: float | None = None  # binary: P(positive class); multiclass: P(predicted class)
     decision: str | None = None  # binary: the class decided at the card's threshold
+    segment: int | None = None  # clustering: the assigned segment number (prediction holds its name)
+    distance: float | None = None  # clustering (k-means): distance to the segment's centre
     reasons: list[Reason] = Field(default_factory=list)  # only for the first max_explain_rows rows
 
 
@@ -448,6 +555,8 @@ def score_new_data(inp: ScoreInput) -> ScoreOutput:
         problems = [f"missing column '{c}'" for c in rep.missing] + rep.wrong_type
         raise ScoringError("The file does not match the columns the model was trained on.", problems)
 
+    if card.task_type == "clustering":
+        return _assign_segments(inp, card, raw, df, rep)
     model = load_pipeline(inp.model_dir)
     names = [f.name for f in card.features]
     types = {f.name: f.semantic_type for f in card.features}
@@ -535,6 +644,71 @@ def score_new_data(inp: ScoreInput) -> ScoreOutput:
     )
 
 
+def _assign_segments(
+    inp: ScoreInput, card: ModelCard, raw: pl.DataFrame, df: pl.DataFrame, rep: SchemaReport
+) -> ScoreOutput:
+    """Clustering: put every new row into the nearest segment of the saved clustering."""
+    model = load_pipeline(inp.model_dir)
+    names = [f.name for f in card.features]
+    X = to_model_frame(df, names, {f.name: f.semantic_type for f in card.features})
+    Xt = np.asarray(model.named_steps["features"].transform(X), dtype=float)
+    est = model.named_steps["model"]
+    labels = est.predict(Xt)
+    proba = est.predict_proba(Xt) if card.family == "gmm" else None
+    dist = est.transform(Xt) if card.family == "kmeans" else None
+    rows = []
+    for i, label in enumerate(int(v) for v in labels):
+        rows.append(
+            ScoredRow(
+                row=i,
+                prediction=card.segment_names[label],
+                segment=label + 1,
+                probability=finite(proba[i, label]) if proba is not None else None,
+                distance=finite(dist[i, label]) if dist is not None else None,
+            )
+        )
+    n_far = sum(1 for r in rows if card.far_distance and r.distance and r.distance > card.far_distance)
+    if n_far:
+        rep.notes.append(
+            f"{n_far} row(s) lie farther from every segment than almost all training rows; their segment is a "
+            "weak fit."
+        )
+    columns = list(raw.columns)
+    out_path = None
+    if inp.out_path:
+        out = raw.to_pandas()
+        extra: dict[str, list[Any]] = {
+            "segment": [r.prediction for r in rows],
+            "segment_number": [r.segment for r in rows],
+        }
+        if proba is not None:
+            extra["membership_probability"] = [r.probability for r in rows]
+        if dist is not None:
+            extra["distance_to_centre"] = [r.distance for r in rows]
+        for name, vals in extra.items():
+            out[name if name not in out.columns else f"{name}_scored"] = vals
+        path = Path(inp.out_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        out.to_csv(path, index=False)
+        out_path, columns = path, list(out.columns)
+    counts = np.bincount(labels, minlength=card.n_segments or 0)
+    text = ", ".join(f"{int(c)} to {card.segment_names[i]}" for i, c in enumerate(counts) if c)
+    return ScoreOutput(
+        summary=f"Assigned {len(rows)} rows to segments: {text}.",
+        n_rows=len(rows),
+        n_explained=0,
+        task_type="clustering",
+        target=card.target,
+        positive_class=None,
+        threshold=None,
+        explained_class=None,
+        schema_report=rep,
+        rows=rows,
+        columns=columns,
+        out_path=str(out_path) if out_path else None,
+    )
+
+
 def _reason_text(r: Reason) -> str:
     what = f"{r.column}={r.value}" if r.column and r.value is not None else r.feature
     return f"{what} ({r.shap:+.3f})"
@@ -572,6 +746,8 @@ __all__ = [
     "card_summary",
     "load_card",
     "load_pipeline",
+    "name_segments",
+    "save_cluster_model",
     "save_final_model",
     "score_new_data",
 ]

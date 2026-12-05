@@ -58,18 +58,29 @@ class BenchmarkSpec(_M):
     name: str
     file: str
     description: str
-    target: str
+    target: str | None  # None for clustering
     task_type: TaskType
     time_column: str | None = None
     n_rows: int
     planted: list[PlantedProblem] = Field(default_factory=list)
     clean_control: bool = False  # True -> no tool may raise a "critical" issue
+    # clustering ground truth: the planted number of segments (None = NO real clusters) and, in a separate file
+    # that is never uploaded, the segment of every row
+    goal: str | None = None
+    true_k: int | None = None
+    labels_file: str | None = None
 
 
 class Manifest(_M):
     version: int = 1
     base_seed: int = BASE_SEED
     datasets: list[BenchmarkSpec]
+
+    def prediction(self) -> list[BenchmarkSpec]:
+        return [d for d in self.datasets if d.task_type != "clustering"]
+
+    def clustering(self) -> list[BenchmarkSpec]:
+        return [d for d in self.datasets if d.task_type == "clustering"]
 
     def get(self, name: str) -> BenchmarkSpec:
         for d in self.datasets:
@@ -559,6 +570,121 @@ def gen_injection_leak(seed: int) -> tuple[pl.DataFrame, BenchmarkSpec]:
     return df, spec
 
 
+# ---- clustering generators (no target; the true segments are written to a separate labels file) ------------
+CLUSTER_SEED_OFFSET = 100
+
+
+def _customers(
+    rng: np.random.Generator,
+    sizes: list[int],
+    means: np.ndarray,
+    spreads: np.ndarray,
+    plan_p: list[list[float]],
+) -> tuple[pl.DataFrame, np.ndarray]:
+    """Customer rows from per-segment normal distributions, shuffled. Columns: an identifier, a constant, five
+    numbers and one category."""
+    names = ["annual_spend", "visits_per_month", "avg_basket", "tenure_months", "age"]
+    truth = np.repeat(np.arange(len(sizes)), sizes)
+    n = len(truth)
+    X = np.vstack([rng.normal(means[i], spreads[i], size=(s, len(names))) for i, s in enumerate(sizes)])
+    plan = np.concatenate(
+        [rng.choice(["basic", "plus", "premium"], size=s, p=plan_p[i]) for i, s in enumerate(sizes)]
+    )
+    order = rng.permutation(n)
+    X, plan, truth = np.clip(X[order], 0, None), plan[order], truth[order]
+    cols: dict[str, object] = {
+        "customer_id": [f"C{v}" for v in 100_000 + rng.choice(900_000, n, replace=False)]
+    }
+    for j, name in enumerate(names):
+        cols[name] = X[:, j].round(1)
+    cols["plan"] = plan.tolist()
+    cols["currency"] = ["USD"] * n
+    return pl.DataFrame(cols), truth
+
+
+def _cluster_spec(name: str, n: int, true_k: int | None, description: str) -> BenchmarkSpec:
+    return BenchmarkSpec(
+        name=name,
+        file=f"{name}.csv",
+        target=None,
+        task_type="clustering",
+        n_rows=n,
+        description=description,
+        goal="Group my customers into segments and describe each one.",
+        true_k=true_k,
+        labels_file=f"{name}.labels.csv",
+        planted=[
+            PlantedProblem(
+                id=f"{name}.id",
+                kind="id_like",
+                columns=["customer_id"],
+                description="customer_id is unique per row and must not be used for similarity.",
+                expected_exclusion="must",
+                detected_by=[
+                    DetectorExpectation(tool="id_like_columns", columns=["customer_id"], min_severity="low")
+                ],
+            )
+        ],
+    )
+
+
+def gen_segments_four(seed: int) -> tuple[pl.DataFrame, BenchmarkSpec, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    #                 spend  visits basket tenure age
+    means = np.array(
+        [[600, 3, 25, 12, 25], [2400, 14, 35, 30, 33], [5200, 5, 190, 55, 52], [1100, 2, 90, 90, 68]], float
+    )
+    spreads = np.array(
+        [[150, 0.8, 7, 4, 3.5], [320, 1.8, 8, 7, 4], [600, 1.2, 22, 9, 5], [220, 0.6, 14, 10, 4.5]]
+    )
+    plans = [[0.85, 0.12, 0.03], [0.15, 0.75, 0.10], [0.03, 0.12, 0.85], [0.70, 0.25, 0.05]]
+    df, truth = _customers(rng, [800, 600, 350, 250], means, spreads, plans)
+    spec = _cluster_spec(
+        "segments_four", df.height, 4, "Customers with FOUR well-separated planted segments."
+    )
+    return df, spec, truth
+
+
+def gen_segments_overlap(seed: int) -> tuple[pl.DataFrame, BenchmarkSpec, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    means = np.array([[1200, 5, 55, 24, 34], [2300, 9, 70, 36, 41], [2000, 4, 115, 52, 50]], float)
+    spreads = np.array([[420, 1.7, 17, 10, 8]] * 3, float)
+    plans = [[0.65, 0.25, 0.10], [0.25, 0.55, 0.20], [0.15, 0.30, 0.55]]
+    df, truth = _customers(rng, [900, 650, 450], means, spreads, plans)
+    spec = _cluster_spec(
+        "segments_overlap", df.height, 3, "Customers with THREE overlapping planted segments."
+    )
+    return df, spec, truth
+
+
+def gen_uniform_noise(seed: int) -> tuple[pl.DataFrame, BenchmarkSpec, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    n = 2000
+    df = pl.DataFrame(
+        {
+            "customer_id": [f"C{v}" for v in 100_000 + rng.choice(900_000, n, replace=False)],
+            "annual_spend": rng.uniform(200, 6000, n).round(1),
+            "visits_per_month": rng.uniform(0, 20, n).round(1),
+            "avg_basket": rng.uniform(10, 220, n).round(1),
+            "tenure_months": rng.uniform(1, 100, n).round(1),
+            "age": rng.uniform(18, 75, n).round(1),
+            "plan": rng.choice(["basic", "plus", "premium"], n).tolist(),
+            "currency": ["USD"] * n,
+        }
+    )
+    spec = _cluster_spec(
+        "uniform_noise", n, None, "CONTROL. Independent uniform noise: there are NO real customer segments."
+    )
+    return df, spec, np.zeros(n, dtype=int)
+
+
+CLUSTER_GENERATORS: list[Callable[[int], tuple[pl.DataFrame, BenchmarkSpec, np.ndarray]]] = [
+    gen_segments_four,
+    gen_segments_overlap,
+    gen_uniform_noise,
+]
+
+
 GENERATORS: list[Callable[[int], tuple[pl.DataFrame, BenchmarkSpec]]] = [
     gen_leaky_churn,
     gen_temporal_default,
@@ -580,6 +706,12 @@ def generate_all(out_dir: str | Path | None = None, base_seed: int = BASE_SEED) 
     for i, gen in enumerate(GENERATORS):
         df, spec = gen(base_seed + i)
         df.write_csv(out / spec.file)
+        specs.append(spec)
+        logger.info("wrote %s (%d rows)", spec.file, df.height)
+    for i, cgen in enumerate(CLUSTER_GENERATORS):
+        df, spec, truth = cgen(base_seed + CLUSTER_SEED_OFFSET + i)
+        df.write_csv(out / spec.file)
+        pl.DataFrame({"segment": truth}).write_csv(out / spec.labels_file)
         specs.append(spec)
         logger.info("wrote %s (%d rows)", spec.file, df.height)
     manifest = Manifest(base_seed=base_seed, datasets=specs)

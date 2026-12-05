@@ -160,12 +160,30 @@ def create_split(
 def load_train(state: RunState, runs_root: str | Path | None = None) -> pl.DataFrame:
     """Read the train split (verifying its hash). Unrestricted: all development happens on train."""
     split = state.dataset.split
-    if split is None:
+    expected = split.train_sha256 if split is not None else state.dataset.unsplit_sha256
+    if expected is None:
         raise SplitError("No split has been created for this run.")
     path = RunPaths.for_run(state.run_id, runs_root).train_parquet
-    if _sha256(path) != split.train_sha256:
+    if _sha256(path) != expected:
         raise SplitError("train.parquet does not match the recorded hash; refusing to use it.")
     return pl.read_parquet(path)
+
+
+def save_unsplit(state: RunState, df: pl.DataFrame, *, runs_root: str | Path | None = None) -> str:
+    """Clustering only: save the whole loaded frame as the run's development data (there is no
+    target, so there
+    is no held-out split) and record its hash."""
+    ds = state.dataset
+    if ds.split is not None or ds.target is not None:
+        raise SplitError("A run with a target uses a held-out split, not the whole frame.")
+    if df.height < 20:
+        raise SplitError(f"Only {df.height} rows; clustering needs at least 20.")
+    paths = RunPaths.for_run(state.run_id, runs_root).ensure()
+    df.write_parquet(paths.train_parquet)
+    ds.unsplit_sha256 = _sha256(paths.train_parquet)
+    ds.n_rows_used = df.height
+    save_state(state, runs_root)
+    return ds.unsplit_sha256
 
 
 def load_test_for_final_eval(

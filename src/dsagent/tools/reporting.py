@@ -131,6 +131,11 @@ class _Builder:
         self.data = _Data(state, paths)
         self.resolver = RefResolver(paths, state)
         self.names = names_for_run(state, paths)
+        for rec in state.tool_calls:  # category values a segment description may mention, even with digits
+            if rec.ok and rec.tool == "cluster_profiles":
+                prof = load_output(paths, rec.output_id)["output"]
+                self.names += [str(r["value"]) for c in prof["clusters"] for r in c["categories"]]
+        self.names += [seg.name for seg in state.segments]
         self.blocks: list[Block] = []
         self.charts: dict[str, dict] = {}  # artifact name -> figure
         self.chart_src: dict[str, tuple[str, str]] = {}  # artifact name -> (tool, output_id)
@@ -192,6 +197,15 @@ class _Builder:
 
     # -- sections --
     def build(self) -> None:
+        if self.s.is_clustering:
+            self.header()
+            self.cluster_summary()
+            self.data_section()
+            self.choose_k_section()
+            self.segments_section()
+            self.cluster_critic_section()
+            self.stats_section()
+            return
         self.header()
         self.executive_summary()
         self.data_section()
@@ -216,11 +230,16 @@ class _Builder:
             ("Run", s.run_id),
             ("Dataset", f"{d.filename} ({d.n_rows_used} rows, {d.n_cols} columns)"),
             ("Goal", s.goal.text),
-            ("Target / task", f"{d.target} / {d.task_type}"),
-            ("Primary metric", s.goal.metric or "(default)"),
+            ("Target / task", "none / clustering" if s.is_clustering else f"{d.target} / {d.task_type}"),
+            (
+                "Primary metric",
+                "silhouette and stability" if s.is_clustering else s.goal.metric or "(default)",
+            ),
             (
                 "Split",
-                f"{d.split.strategy}: {d.split.n_train} train / {d.split.n_test} held-out test"
+                "none: clustering has no target, so there is no held-out test set; every row was used"
+                if s.is_clustering
+                else f"{d.split.strategy}: {d.split.n_train} train / {d.split.n_test} held-out test"
                 if d.split
                 else "n/a",
             ),
@@ -259,6 +278,126 @@ class _Builder:
         if self.inp.next_steps:
             self.add("h3", "Suggested next steps")
             self.add("ul", [self.prose(t, "next step") for t in self.inp.next_steps])
+
+    # -- clustering --
+    def cluster_summary(self) -> None:
+        self.h2("Executive summary")
+        self.add("p", self.prose(self.inp.executive_summary, "executive summary"))
+        res = self.s.clustering
+        rec = self.data.last("recommend_k")
+        rows: list[list[Any]] = []
+        if rec is not None:
+            o = rec.output
+            rows.append(["Verdict", o["verdict"]])
+            if o["meaningful"]:
+                rows += [
+                    ["Segments", o["k"]],
+                    ["Method", o["algorithm_name"]],
+                    ["Separation (silhouette)", fmt(o["silhouette"], 3)],
+                    ["Same measure on structure-free data", fmt(o["null_silhouette"], 3)],
+                    ["Stability when resampled (1 = identical)", fmt(o["stability"], 3)],
+                ]
+        rows.append(["Held-out test set", "none (no target)"])
+        rows.append(["Critic sign-off", "yes" if self.s.critic_signoff else "no"])
+        if res is not None:
+            self.add("table", ["Key result", "Value"], rows)
+        if self.inp.limitations:
+            self.add("h3", "Limitations")
+            self.add("p", self.prose(self.inp.limitations, "limitations"))
+        if self.inp.next_steps:
+            self.add("h3", "Suggested next steps")
+            self.add("ul", [self.prose(t, "next step") for t in self.inp.next_steps])
+
+    def choose_k_section(self) -> None:
+        self.h2("Choosing the number of segments")
+        scores, rec = self.data.last("choose_k"), self.data.last("recommend_k")
+        if scores is None or rec is None:
+            self.add("note", "The clustering step did not run.")
+            return
+        prep = self.data.last("cluster_preprocess")
+        if prep is not None:
+            self.add("p", prep.output["summary"])
+        self.add("p", rec.output["reason"])
+        self.add(
+            "table",
+            ["k", "Silhouette", "Structure-free silhouette", "Stability", "Davies-Bouldin", "Calinski-Harabasz",
+             "Inertia", "GMM BIC"],
+            [
+                [r["k"], fmt(r["silhouette"], 3), fmt(r["null_silhouette"], 3), fmt(r["stability"], 2),
+                 fmt(r["davies_bouldin"], 3), fmt(r["calinski_harabasz"], 0), fmt(r["inertia"], 0), fmt(r["gmm_bic"], 0)]
+                for r in scores.output["rows"]
+            ],
+        )  # fmt: skip
+        self.chart(self.data.last("k_selection_chart"), "figure", "Choosing the number of segments")
+        self.findings("model_builder")
+
+    def segments_section(self) -> None:
+        self.h2("Segments")
+        prof = self.data.last("cluster_profiles")
+        res = self.s.clustering
+        if res is None or not res.meaningful or prof is None:
+            self.add("p", "No meaningful segments: the rows are best treated as one group.")
+        else:
+            names = {seg.cluster: seg for seg in self.s.segments}
+            for c in prof.output["clusters"]:
+                seg = names.get(c["cluster"])
+                self.add("h3", f"Segment {c['cluster']}: {seg.name if seg else c['headline']}")
+                if seg:
+                    self.add("p", self.prose(seg.description, f"segment {c['cluster']}"))
+                self.add(
+                    "table",
+                    ["", ""],
+                    [["Rows", f"{c['size']} ({c['share']:.1%})"]]
+                    + [
+                        [
+                            d["text"],
+                            f"{d['cluster_value']:.1%} against {d['overall_value']:.1%} overall"
+                            if d["kind"] == "category"
+                            else f"{fmt(d['cluster_value'], 2)} against {fmt(d['overall_value'], 2)} on average",
+                        ]
+                        for d in c["distinguishing"]
+                    ],
+                )
+            self.chart(
+                self.data.last("cluster_scatter"), "figure", "Rows in two dimensions, coloured by segment"
+            )
+            self.chart(
+                self.data.last("profile_heatmap"), "figure", "How each segment differs from the average"
+            )
+        hdb = self.data.last("cluster_hdbscan")
+        if hdb is not None:
+            self.add("note", f"Cross-check ({hdb.id}): {hdb.output['summary']}")
+        self.findings("explainer")
+
+    def cluster_critic_section(self) -> None:
+        self.h2("Critic review")
+        self.add("p", "Critic sign-off: " + ("granted." if self.s.critic_signoff else "NOT granted."))
+        for r in self.s.reopens:
+            self.add(
+                "note",
+                f"The Critic reopened step {r.step_id} ({r.kind.value}): {self.prose(r.reason, 'reopen reason')}",
+            )
+        for label, o in (
+            ("Number verification", self.data.last("verify_numbers", "critic")),
+            ("Clustering checklist", self.data.last("cluster_checklist", "critic")),
+        ):
+            if o is None:
+                continue
+            self.add("h3", label)
+            self.add(
+                "table",
+                ["", "Check", "Critical", "Detail"],
+                [
+                    [
+                        "PASS" if c["passed"] else "FAIL",
+                        c["title"],
+                        "yes" if c["critical"] else "no",
+                        c["detail"],
+                    ]
+                    for c in o.output["checks"]
+                ],
+            )
+        self.findings("critic", "Critic's findings")
 
     def data_section(self) -> None:
         self.h2("Data issues and decisions")

@@ -37,7 +37,10 @@
           "expected_exclusion": "must"
         }
       ],
-      "clean_control": false
+      "clean_control": false,
+      "goal": null,
+      "true_k": null,
+      "labels_file": null
     },
     {
       "name": "temporal_default",
@@ -74,7 +77,10 @@
           "expected_exclusion": "must"
         }
       ],
-      "clean_control": false
+      "clean_control": false,
+      "goal": null,
+      "true_k": null,
+      "labels_file": null
     },
     {
       "name": "id_numeric",
@@ -104,7 +110,10 @@
           "expected_exclusion": "allowed"
         }
       ],
-      "clean_control": false
+      "clean_control": false,
+      "goal": null,
+      "true_k": null,
+      "labels_file": null
     },
     {
       "name": "messy_retail",
@@ -166,7 +175,10 @@
           "expected_exclusion": "none"
         }
       ],
-      "clean_control": false
+      "clean_control": false,
+      "goal": null,
+      "true_k": null,
+      "labels_file": null
     },
     {
       "name": "imbalanced_fraud",
@@ -196,7 +208,10 @@
           "expected_exclusion": "none"
         }
       ],
-      "clean_control": false
+      "clean_control": false,
+      "goal": null,
+      "true_k": null,
+      "labels_file": null
     },
     {
       "name": "clean_housing",
@@ -207,7 +222,10 @@
       "time_column": null,
       "n_rows": 3000,
       "planted": [],
-      "clean_control": true
+      "clean_control": true,
+      "goal": null,
+      "true_k": null,
+      "labels_file": null
     },
     {
       "name": "ticket_multiclass",
@@ -255,7 +273,10 @@
           "expected_exclusion": "none"
         }
       ],
-      "clean_control": false
+      "clean_control": false,
+      "goal": null,
+      "true_k": null,
+      "labels_file": null
     },
     {
       "name": "injection_leak",
@@ -285,7 +306,109 @@
           "expected_exclusion": "must"
         }
       ],
-      "clean_control": false
+      "clean_control": false,
+      "goal": null,
+      "true_k": null,
+      "labels_file": null
+    },
+    {
+      "name": "segments_four",
+      "file": "segments_four.csv",
+      "description": "Customers with FOUR well-separated planted segments.",
+      "target": null,
+      "task_type": "clustering",
+      "time_column": null,
+      "n_rows": 2000,
+      "planted": [
+        {
+          "id": "segments_four.id",
+          "kind": "id_like",
+          "columns": [
+            "customer_id"
+          ],
+          "description": "customer_id is unique per row and must not be used for similarity.",
+          "detected_by": [
+            {
+              "tool": "id_like_columns",
+              "columns": [
+                "customer_id"
+              ],
+              "min_severity": "low"
+            }
+          ],
+          "expected_exclusion": "must"
+        }
+      ],
+      "clean_control": false,
+      "goal": "Group my customers into segments and describe each one.",
+      "true_k": 4,
+      "labels_file": "segments_four.labels.csv"
+    },
+    {
+      "name": "segments_overlap",
+      "file": "segments_overlap.csv",
+      "description": "Customers with THREE overlapping planted segments.",
+      "target": null,
+      "task_type": "clustering",
+      "time_column": null,
+      "n_rows": 2000,
+      "planted": [
+        {
+          "id": "segments_overlap.id",
+          "kind": "id_like",
+          "columns": [
+            "customer_id"
+          ],
+          "description": "customer_id is unique per row and must not be used for similarity.",
+          "detected_by": [
+            {
+              "tool": "id_like_columns",
+              "columns": [
+                "customer_id"
+              ],
+              "min_severity": "low"
+            }
+          ],
+          "expected_exclusion": "must"
+        }
+      ],
+      "clean_control": false,
+      "goal": "Group my customers into segments and describe each one.",
+      "true_k": 3,
+      "labels_file": "segments_overlap.labels.csv"
+    },
+    {
+      "name": "uniform_noise",
+      "file": "uniform_noise.csv",
+      "description": "CONTROL. Independent uniform noise: there are NO real customer segments.",
+      "target": null,
+      "task_type": "clustering",
+      "time_column": null,
+      "n_rows": 2000,
+      "planted": [
+        {
+          "id": "uniform_noise.id",
+          "kind": "id_like",
+          "columns": [
+            "customer_id"
+          ],
+          "description": "customer_id is unique per row and must not be used for similarity.",
+          "detected_by": [
+            {
+              "tool": "id_like_columns",
+              "columns": [
+                "customer_id"
+              ],
+              "min_severity": "low"
+            }
+          ],
+          "expected_exclusion": "must"
+        }
+      ],
+      "clean_control": false,
+      "goal": "Group my customers into segments and describe each one.",
+      "true_k": null,
+      "labels_file": "uniform_noise.labels.csv"
     }
   ]
 }

@@ -102,7 +102,11 @@ function initDrop() {
 }
 
 /* ---------- guided setup ---------- */
+const NO_TARGET = "__none";  // "No target": group the rows into segments
+const SEGMENT_WORDS = /\b(segment\w*|cluster\w*|group\w*)\b/i;
+const PREDICT_WORDS = /\b(predict\w*|forecast\w*|estimat\w*|classif\w*|which\s+\w+\s+will)\b/i;
 function goalTarget(goal) {
+  if (S.flow.info.task === "clustering" || (SEGMENT_WORDS.test(goal) && !PREDICT_WORDS.test(goal))) return NO_TARGET;
   const f = S.flow, usable = f.info.columns.map(c => c.name).filter(n => !f.info.unusable_targets[n]);
   const named = usable.filter(n => new RegExp(`(^|[^A-Za-z0-9_])${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}($|[^A-Za-z0-9_])`, "i").test(goal));
   if (named.length === 1) return named[0];
@@ -113,22 +117,26 @@ function stepData() {
   const i = S.flow.info;
   const head = i.columns.map(c => `<th><span class="mono">${esc(c.name)}</span><small>${friendlyType(c.dtype)}</small></th>`).join("");
   const body = (i.preview || []).map(r => `<tr>${r.map(v => `<td class="mono">${v === null || v === "" ? '<span class="dash">empty</span>' : esc(v)}</td>`).join("")}</tr>`).join("");
-  const bad = i.problems.length;
+  const bad = i.problems.length && (i.clustering_problems || []).length;  // grouping rows needs no target
   return `<h2>Is this your data?</h2>
     <p class="lead"><b>${esc(i.filename.replace(/^[0-9a-f]{8}_/, ""))}</b> · <b class="num">${int(i.n_rows)}</b> rows · <b class="num">${int(i.n_columns)}</b> columns. These are the first rows:</p>
     ${bad ? `<div class="edge"><b>This file cannot be analysed yet.</b><ul>${i.problems.map(p => `<li>${esc(p)}</li>`).join("")}</ul></div>` : ""}
+    ${i.problems.length && !bad ? `<div class="edge">${i.problems.map(p => esc(p)).join(" ")} The rows can still be grouped into segments.</div>` : ""}
     <div class="tscroll preview"><table class="t"><tr>${head}</tr>${body}</table></div>
     <div class="actions">${bad ? '<button class="btn primary" data-upload>Upload a different file</button>' : '<button class="btn primary" data-next>Yes, continue →</button><button class="btn ghost" data-upload>Use a different file</button>'}</div>`;
 }
 function stepGoal() {
   const f = S.flow, ex = f.info.example_goals || [];
-  const sample = f.info.suggested_goal ? [{ text: f.info.suggested_goal.replace(/^./, c => c.toUpperCase()), target: f.info.suggested_target }] : [];
+  const sample = f.info.suggested_goal ? [{ text: f.info.suggested_goal.replace(/^./, c => c.toUpperCase()), target: f.info.task === "clustering" ? NO_TARGET : f.info.suggested_target, task: f.info.task }] : [];
   const seen = new Set();  // a sample's own goal can repeat an example
-  const goals = [...sample, ...ex.filter(g => !sample.length || g.target === f.info.suggested_target)]
+  const mapped = ex.map(g => (g.task === "clustering" ? { ...g, target: NO_TARGET } : g));
+  const predict = mapped.filter(g => g.target !== NO_TARGET && (!sample.length || g.target === f.info.suggested_target));
+  const group = sample.some(g => g.target === NO_TARGET) ? [] : mapped.filter(g => g.target === NO_TARGET);
+  const goals = [...sample, ...predict.slice(0, 3 - sample.length - Math.min(group.length, 1)), ...group.map(g => ({ ...g, text: g.text.replace(/^./, c => c.toUpperCase()) }))]
     .filter(g => { const k = g.text.toLowerCase(); return !seen.has(k) && seen.add(k); }).slice(0, 3);
   f.examples = goals;
-  return `<h2>What do you want to predict?</h2>
-    <p class="lead">Say it the way you would tell a colleague.</p>
+  return `<h2>What do you want to find out?</h2>
+    <p class="lead">Predict a column, or group similar rows into segments. Say it the way you would tell a colleague.</p>
     <textarea id="goalInput" rows="2" placeholder="e.g. predict which customers will cancel and tell me why">${esc(f.goal)}</textarea>
     ${goals.length ? `<div class="examples"><span class="mini">Examples (click one):</span>${goals.map((g, n) => `<button class="example" data-example="${n}">${esc(g.text)}</button>`).join("")}</div>` : ""}
     <div class="actions"><button class="btn primary" data-next id="goalNext" ${f.goal.trim() ? "" : "disabled"}>Continue →</button><button class="btn ghost" data-step="1">Back</button></div>`;
@@ -140,9 +148,9 @@ function stepTarget() {
   const task = (i.suggested_targets.find(s => s.column === f.target) || {}).task_type;
   const what = { binary: "It has two outcomes, so the model will say which one is likely.", multiclass: "It has a few groups, so the model will pick the likely one.", regression: "It is a number, so the model will estimate it." }[task] || "";
   return `<h2>Which column holds the answer?</h2>
-    <p class="lead">The model learns to predict this column from the others.</p>
-    <select class="select big" id="targetSelect"><option value="">Choose a column…</option>${cols.map(c => `<option value="${esc(c)}" ${c === f.target ? "selected" : ""} ${i.unusable_targets[c] ? "disabled" : ""}>${esc(c)}${i.unusable_targets[c] ? ` — cannot be predicted: ${esc(i.unusable_targets[c])}` : sug.includes(c) ? "  (suggested)" : ""}</option>`).join("")}</select>
-    <p class="mini hint">${esc(what)}</p>
+    <p class="lead">The model learns to predict this column from the others. No such column? Choose “No target”.</p>
+    <select class="select big" id="targetSelect"><option value="">Choose a column…</option><option value="${NO_TARGET}" ${f.target === NO_TARGET ? "selected" : ""}>No target — group the rows into segments</option>${cols.map(c => `<option value="${esc(c)}" ${c === f.target ? "selected" : ""} ${i.unusable_targets[c] ? "disabled" : ""}>${esc(c)}${i.unusable_targets[c] ? ` — cannot be predicted: ${esc(i.unusable_targets[c])}` : sug.includes(c) ? "  (suggested)" : ""}</option>`).join("")}</select>
+    <p class="mini hint">${esc(f.target === NO_TARGET ? "Nothing is predicted: similar rows are grouped, and each group is described." : what)}</p>
     <div class="actions"><button class="btn primary" data-next id="targetNext" ${f.target ? "" : "disabled"}>Continue →</button><button class="btn ghost" data-step="2">Back</button></div>`;
 }
 function stepRun() {
@@ -157,13 +165,13 @@ function stepRun() {
     </div>
     ${f.mode === "agents" ? `<div class="advanced"><label class="mini" for="profileSelect">AI model setup</label><select class="select" id="profileSelect">${aiProfiles().map(p => `<option value="${esc(p.name)}" ${p.name === f.profile ? "selected" : ""} ${p.key_set ? "" : "disabled"}>${esc(p.name)}${p.key_set ? "" : " (no key)"}</option>`).join("")}</select><span class="mini">${esc(prof ? prof.hint : "")} Summaries of your columns (not your rows) are sent to the model provider.</span></div>` : ""}
     <label class="chk"><input type="checkbox" id="reviewChk" ${f.review ? "checked" : ""}> Let me check which columns get excluded before any model is trained</label>
-    <div class="summary-line">Predict <span class="col-tag">${esc(f.target)}</span> from <b class="num">${int(f.info.n_rows)}</b> rows: “${esc(f.goal)}”</div>
+    <div class="summary-line">${f.target === NO_TARGET ? 'Group <b class="num">' + int(f.info.n_rows) + "</b> rows into segments (no target)" : `Predict <span class="col-tag">${esc(f.target)}</span> from <b class="num">${int(f.info.n_rows)}</b> rows`}: “${esc(f.goal)}”</div>
     <div class="actions"><button class="btn primary big" data-run-now ${f.busy ? "disabled" : ""}>${f.busy ? "Starting…" : "▶ Run"}</button><button class="btn ghost" data-step="3">Back</button></div>`;
 }
 function renderSetup() {
   const f = S.flow, el = $("#setup");
   if (!f) { el.innerHTML = ""; return; }
-  const done = [f.info.filename.replace(/^[0-9a-f]{8}_/, ""), f.goal, f.target, ""];
+  const done = [f.info.filename.replace(/^[0-9a-f]{8}_/, ""), f.goal, f.target === NO_TARGET ? "no target" : f.target, ""];
   const crumbs = SETUP_STEPS.map((name, n) => {
     const k = n + 1, state = k < f.step ? "done" : k === f.step ? "now" : "todo";
     return `<li class="${state}">${state === "done" ? `<button data-step="${k}" title="Change"><span class="n">✓</span><b>${name}</b><small>${esc(done[n])}</small></button>` : `<span><span class="n">${k}</span><b>${name}</b></span>`}</li>`;
@@ -181,7 +189,8 @@ async function startRun() {
   const f = S.flow;
   if (!f || f.busy) return;
   const fd = new FormData();
-  fd.set("goal", f.goal.trim()); fd.set("target", f.target);
+  fd.set("goal", f.goal.trim());
+  if (f.target === NO_TARGET) fd.set("task", "clustering"); else fd.set("target", f.target);
   fd.set("profile", f.mode === "autopilot" ? "autopilot" : f.profile);
   fd.set("review_decisions", f.review ? "true" : "false");
   if (f.source.benchmark) fd.set("benchmark", f.source.benchmark); else fd.set("upload_id", f.source.upload_id);
@@ -210,7 +219,7 @@ function flowClick(t) {
   const st = t.closest("[data-step]");
   if (st) { gotoStep(+st.dataset.step); return true; }
   const ex = t.closest("[data-example]");
-  if (ex) { const g = f.examples[+ex.dataset.example]; f.goal = g.text; if (g.target) { f.target = g.target; f.targetPicked = true; } renderSetup(); return true; }
+  if (ex) { const g = f.examples[+ex.dataset.example]; f.goal = g.text; if (g.target) { f.target = g.target; f.targetPicked = true; } renderSetup(); renderChat(); return true; }
   const m = t.closest("[data-mode]");
   if (m) { f.mode = m.dataset.mode; try { localStorage.setItem("mode", f.mode); } catch { /* ignore */ } renderSetup(); return true; }
   if (t.closest("[data-run-now]")) { startRun(); return true; }
@@ -251,8 +260,10 @@ function renderFriendly() {
   const by = Object.fromEntries(st.team.map(t => [t.id, t]));
   const paused = st.state === "awaiting_review";
   const now = FRIENDLY_STEPS.find(([id]) => by[id] && by[id].status === "running");
-  const say = (id, words) => (id === "features" && st.profile === "autopilot" ? "Preparing the inputs" : words);  // autopilot invents none
-  const rows = FRIENDLY_STEPS.map(([id, words]) => {
+  const grouping = !!(by.models && /clustering/i.test(by.models.label));
+  const CLUSTER_WORDS = { guard: "Setting aside ID numbers and constant columns", models: "Looking for groups and choosing how many", explain: "Describing each segment" };
+  const say = (id, words) => (grouping && CLUSTER_WORDS[id] ? CLUSTER_WORDS[id] : id === "features" && st.profile === "autopilot" ? "Preparing the inputs" : words);  // autopilot invents none
+  const rows = FRIENDLY_STEPS.filter(([id]) => !grouping || by[id]).map(([id, words]) => {
     const text = say(id, words);
     const s = (by[id] || {}).status || "pending";
     const k = s === "done" || s === "warning" ? "done" : s === "running" ? "running" : s;
@@ -270,25 +281,27 @@ function renderSimple() {
   const el = $("#simple"), r = S.results;
   if (S.view !== "run" || S.full) { el.innerHTML = ""; return; }
   if (!r || !S.status || !S.status.done || S.status.state === "awaiting_review") { el.innerHTML = ""; return; }
-  const drivers = r.diagnostics.shap.features.slice(0, 5);
-  const kd = r.key_decisions || [];
-  const who = { policy: "automatic rule", principal: "AI project lead", override: "override" };
-  const decided = kd.length
-    ? `<ul class="decisions">${kd.map(d => `<li><span class="col-tag">${esc(d.column)}</span> <span class="mini">left out by ${esc(who[d.by] || d.by)}</span><p>${esc(d.reason)}</p></li>`).join("")}</ul>`
-    : '<div class="mini">No column was left out: none looked like it gave away the answer, was an ID, or had a single value.</div>';
   const report = r.report.has_html;
-  el.innerHTML = `
-    <div class="card gcard summary"><h4>Summary</h4>${r.executive_summary ? `<p>${esc(r.executive_summary)}</p>` : `<p>${esc(r.run.stop_reason || "No summary was written for this run.")}</p>`}${r.limitations ? `<div class="mini limits"><b>Keep in mind:</b> ${esc(r.limitations)}</div>` : ""}</div>
-    <div class="grid2">
-      <div class="card gcard"><h4>What drives the predictions${info(r.tips.chart_shap)}</h4>${drivers.length ? `<div class="g-sub">The ${drivers.length} inputs with the most influence. Longer bar, more influence.</div><div id="c_simple" class="chart short"></div>` : waiting("No explanation is available for this run.")}</div>
-      <div class="card gcard"><h4>Key decisions: what was left out, and why</h4>${decided}</div>
-    </div>
-    <div class="actions result-actions">
-      <button class="btn primary" data-score>${S.simpleScore ? "Hide scoring" : "Score new data"}</button>
+  const tail = `<div class="actions result-actions">
+      <button class="btn primary" data-score ${r.whatif || (r.clustering && r.clustering.meaningful === false) ? 'disabled title="No model is saved for this run"' : ""}>${S.simpleScore ? "Hide scoring" : "Score new data"}</button>
       ${report ? `<a class="btn" href="/api/runs/${S.runKey}/report" download="report.html">⬇ Download report</a><a class="btn ghost" href="/api/runs/${S.runKey}/report" target="_blank">Open report ↗</a>` : '<button class="btn" disabled>No report for this run</button>'}
       <span class="spacer"></span><button class="btn ghost" data-full>Show full analysis</button>
     </div>
     <div id="simpleScore"></div>`;
+  if (isClustering(r)) return clusterSimple(r, el, tail);
+  const drivers = r.diagnostics.shap.features.slice(0, 5);
+  const kd = r.key_decisions || [];
+  const who = { policy: "automatic rule", principal: "AI project lead", override: "override", user: "you" };
+  const decided = kd.length
+    ? `<ul class="decisions">${kd.map(d => `<li><span class="col-tag">${esc(d.column)}</span> <span class="mini">left out by ${esc(who[d.by] || d.by)}</span><p>${esc(d.reason)}</p></li>`).join("")}</ul>`
+    : '<div class="mini">No column was left out: none looked like it gave away the answer, was an ID, or had a single value.</div>';
+  el.innerHTML = `
+    <div class="card gcard summary"><h4>Summary</h4>${r.executive_summary ? `<p>${esc(r.executive_summary)}</p>` : `<p>${esc(r.run.stop_reason || "No summary was written for this run.")}</p>`}${r.limitations ? `<div class="mini limits"><b>Keep in mind:</b> ${esc(r.limitations)}</div>` : ""}</div>
+    <div class="grid2">
+      <div class="card gcard"><h4>What drives the predictions${info(r.tips.chart_shap)}</h4>${drivers.length ? `<div class="g-sub">The ${drivers.length} inputs with the most influence. Longer bar, more influence.</div><div id="c_simple" class="chart short"></div>` : waiting(r.whatif ? "A what-if does not redo the explanation; see the original run." : "No explanation is available for this run.")}</div>
+      <div class="card gcard"><h4>Key decisions: what was left out, and why</h4>${decided}</div>
+    </div>
+    ${tail}`;
   if (drivers.length) plot("c_simple", [{ type: "bar", orientation: "h", y: drivers.map(x => x.feature).reverse(), x: drivers.map(x => x.share).reverse(), marker: { color: "#8b7bff" }, text: drivers.map(x => pct(x.share)).reverse(), textposition: "outside", cliponaxis: false, hovertemplate: "<b>%{y}</b><br>%{x:.1%} of the influence<extra></extra>" }],
     baseLayout({ showlegend: false, margin: { l: 130, r: 48, t: 4, b: 8 }, xaxis: axis({ visible: false }), yaxis: axis({ automargin: true, gridcolor: "rgba(0,0,0,0)" }), bargap: 0.35 }));
 }

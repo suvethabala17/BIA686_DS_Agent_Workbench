@@ -11,6 +11,8 @@ Permanent rules for anyone (human or AI) working in this repo. These override co
   Model Builder (modeling + tuning diagnostics merged), Explainer (SHAP), Critic. There is **no separate
   Reporter**: the report is a template the Principal fills, and every number in it is a placeholder resolved from
   tool outputs.
+- Phase 9 added a **Chat** front-end agent (it starts runs and answers from tool outputs; it is not a pipeline
+  specialist) and a **clustering** path, where the Model Builder acts as Cluster Builder with its own allowlist.
 - **Target finish date: 2026-11-24.** The official course deadline is about 2026-12-10. Scope is trimmed to fit;
   anything cut is listed under "Future roadmap (post-deadline)" in `docs/ARCHITECTURE.md`. It must still stay
   deployable later (API + UI split, config-driven, no hard-coded local paths or keys).

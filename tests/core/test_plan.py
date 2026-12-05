@@ -51,9 +51,10 @@ def test_report_pulls_in_the_whole_chain():
 
 
 def test_steps_are_reordered_and_dependencies_rebuilt():
-    full = plan_of(*reversed(list(K)))  # every kind, in reverse order
+    prediction = [k for k in K if k is not K.cluster]  # clustering has its own chain
+    full = plan_of(*reversed(prediction))  # every kind, in reverse order
     fixed = validate_plan(full)
-    assert kinds(fixed) == list(K)
+    assert kinds(fixed) == prediction
     by = {s.kind: s for s in fixed.steps}
     assert by[K.explain].depends_on == [
         by[K.modeling].id,
