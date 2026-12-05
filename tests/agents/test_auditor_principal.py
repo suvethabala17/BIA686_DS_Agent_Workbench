@@ -10,6 +10,7 @@ from dsagent.core.outputs import TOOL_REGISTRY
 from dsagent.core.plan import validate_plan
 from dsagent.core.refs import resolve_refs
 from dsagent.core.state import EvidenceRef, Finding, Plan, PlanStep, StepKind
+from dsagent.tools.playbooks import PLAYBOOK_TOOLS
 from tests.agents.conftest import Script, last_tool_json, offered_tools, reply, tool_messages
 
 
@@ -32,7 +33,8 @@ def finding(detail="Missing share is {{ref:profile_dataset-001.pct_missing_cells
 
 # ---- allowlists -------------------------------------------------------------------------------------------
 def test_auditor_allowlist_is_exactly_profiling_quality_and_their_charts():
-    assert set(AUDITOR_SPEC.allowed_tools) == set(AUDITOR_TOOLS) == set(PROFILE_TOOLS) | set(QUALITY_TOOLS)
+    assert set(AUDITOR_SPEC.allowed_tools) == set(AUDITOR_TOOLS) | set(PLAYBOOK_TOOLS)
+    assert set(AUDITOR_TOOLS) == set(PROFILE_TOOLS) | set(QUALITY_TOOLS)
     assert all(t in TOOL_REGISTRY for t in AUDITOR_TOOLS)
     for forbidden in ("train_cv", "final_holdout_evaluation", "shap_global", "optuna_search", "drop_columns"):
         assert forbidden not in AUDITOR_TOOLS
@@ -49,6 +51,7 @@ def test_principal_allowlist_has_planning_tools_plus_the_two_it_runs_itself():
         "render_report",  # fills the report template
         "export_pipeline_code",  # writes pipeline.py after the final evaluation
         "save_final_model",  # saves the refit pipeline + model card after the final evaluation (Phase 6)
+        *PLAYBOOK_TOOLS,  # read-only
     }
     assert all(t in TOOL_REGISTRY for t in PRINCIPAL_SPEC.allowed_tools)
 
@@ -61,7 +64,7 @@ def test_each_audit_step_only_offers_its_own_tools(make_runtime):
     step = audit_state(state, StepKind.quality)
     run_audit_step(runtime, state, step, ctx)
     offered = offered_tools(script.requests[0])
-    assert set(offered) == set(QUALITY_TOOLS) | {"submit_audit"}  # not the profiling tools
+    assert set(offered) == set(QUALITY_TOOLS) | set(PLAYBOOK_TOOLS) | {"submit_audit"}  # not the profiling tools
 
 
 # ---- the auditor's findings are checked ------------------------------------------------------------------
@@ -260,6 +263,7 @@ def test_principal_plan_uses_tools_then_submits_and_question_when_ambiguous(make
         "detect_task_type",
         "list_metrics_for_task",
         "submit_plan",
+        *PLAYBOOK_TOOLS,
     }
 
 

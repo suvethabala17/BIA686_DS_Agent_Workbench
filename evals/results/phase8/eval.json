@@ -1,0 +1,25 @@
+{
+  "eval_id": "phase8",
+  "created": "2026-12-05T17:37:02+00:00",
+  "invocations": [
+    {
+      "at": "2026-12-05T17:37:02+00:00",
+      "profiles": [
+        "claude_dev"
+      ],
+      "datasets": [
+        "clean_housing",
+        "id_numeric",
+        "imbalanced_fraud",
+        "injection_leak",
+        "leaky_churn",
+        "messy_retail",
+        "temporal_default",
+        "ticket_multiclass"
+      ],
+      "repeats": 1,
+      "max_usd": 0.6,
+      "allow_fallback": false
+    }
+  ]
+}

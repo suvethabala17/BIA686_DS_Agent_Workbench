@@ -248,7 +248,7 @@ def run_facts(state: RunState, paths: RunPaths) -> list[FactRef]:
         for i, row in enumerate(lb[1]["rows"][:5]):
             add(f"cross-validation score of {row['family']}", lb, f"rows[{i}].mean")
     add("overfitting of the selected model", last("overfit_gap"), "severity")
-    shap = last("shap_global")
+    shap = last("shap_global") or last("permutation_importance")
     if shap:
         for i, f in enumerate(shap[1]["features"][:5]):
             add(f"influence share of {f['feature']}", shap, f"features[{i}].share", "pct")

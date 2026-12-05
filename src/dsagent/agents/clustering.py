@@ -24,7 +24,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from dsagent.agents.auditor import evidence_problems, prose_problems
 from dsagent.agents.common import (
-    NUMBER_RULES,
     FindingDraft,
     add_findings,
     call_tool,
@@ -35,9 +34,11 @@ from dsagent.agents.common import (
 from dsagent.agents.runtime import AgentRuntime, AgentSpec, Submission, TurnResult, compact_result
 from dsagent.core.context import ToolContext
 from dsagent.core.plan import CRITIC, EXPLAINER, MODEL_BUILDER
+from dsagent.core.playbooks import load_agent_prompt
 from dsagent.core.refs import RefResolver, find_bare_numbers
 from dsagent.core.state import ClusteringResult, EvidenceRef, PlanStep, RunState, RunWarning, SegmentName
 from dsagent.tools.clustering import PREPROCESSING_TEXT
+from dsagent.tools.playbooks import PLAYBOOK_TOOLS
 
 logger = logging.getLogger("dsagent.agents.clustering")
 
@@ -56,15 +57,9 @@ CLUSTER_TOOLS: tuple[str, ...] = (
     "save_cluster_model",
 )
 
-CLUSTER_SYSTEM_PROMPT = f"""You are the Model Builder of a data-science workbench, on a CLUSTERING run: there is \
-no target; the aim is to find groups of similar rows. The system has already run the standard tools (all \
-calculations are done by tools) and shows you their results with their output ids. The number of clusters is \
-decided by the rule in recommend_k, never by you. If the rule says there are no meaningful clusters, say so \
-plainly and do not describe groups. You interpret the results and write findings; call the submit tool.
+CLUSTER_SYSTEM_PROMPT = load_agent_prompt("cluster_builder")
 
-{NUMBER_RULES}"""
-
-CLUSTER_SPEC = AgentSpec(name=MODEL_BUILDER, allowed_tools=CLUSTER_TOOLS, system_prompt=CLUSTER_SYSTEM_PROMPT)
+CLUSTER_SPEC = AgentSpec(name=MODEL_BUILDER, allowed_tools=(*CLUSTER_TOOLS, *PLAYBOOK_TOOLS), system_prompt=CLUSTER_SYSTEM_PROMPT, role="cluster_builder")
 
 CLUSTER_TASK = """STEP cluster. Results of the standard clustering battery are below. Call submit_clustering with \
 2-4 findings: the verdict of the rule (cite recommend_k, e.g. its reason field), how stable and well separated \
@@ -75,15 +70,9 @@ NO_STRUCTURE_TASK = """STEP cluster. The rule found NO meaningful clusters (resu
 submit_clustering with 1-3 findings saying so plainly (cite recommend_k, e.g. its reason field) and what that \
 means: treat the customers / rows as one group rather than inventing segments."""
 
-EXPLAIN_SYSTEM_PROMPT = f"""You are the Explainer of a data-science workbench, on a CLUSTERING run. For each \
-segment give a short plain-language name a business reader understands (no digits, no jargon, no "cluster") and \
-one or two sentences saying what sets it apart from the average, using only the profile you are shown. Numbers \
-only as placeholders; shares are fractions, so add |pct. Do not claim causes or intentions the data does not \
-show.
+EXPLAIN_SYSTEM_PROMPT = load_agent_prompt("cluster_explainer")
 
-{NUMBER_RULES}"""
-
-SEGMENT_SPEC = AgentSpec(name=EXPLAINER, allowed_tools=(), system_prompt=EXPLAIN_SYSTEM_PROMPT)
+SEGMENT_SPEC = AgentSpec(name=EXPLAINER, allowed_tools=PLAYBOOK_TOOLS, system_prompt=EXPLAIN_SYSTEM_PROMPT)
 
 
 class ClusterReport(BaseModel):
@@ -345,21 +334,10 @@ def apply_segments(ctx: ToolContext, state: RunState, rep: SegmentReport) -> Non
 # ======================================================================================================
 # critic
 # ======================================================================================================
-CRITIC_SYSTEM_PROMPT = f"""You are the Critic of a data-science workbench: an adversarial reviewer of a \
-CLUSTERING run. Two deterministic checklists (number verification and the clustering checklist: scaling, \
-identifiers left out, k chosen by the rule, stability, structure versus noise, no giant cluster) have already \
-been run by tools; you interpret them and decide. You never calculate anything.
-
-Verdicts: "sign_off" when the work is sound (never allowed while a CRITICAL check failed); "reopen" to send the \
-cluster or explain step back with a reason; "block" when a critical check failed and cannot be fixed. Finding no \
-meaningful clusters is a valid, sound result when the checks pass. A failing non-critical check is a caveat. \
-Write 1-3 findings. Cite ONLY these fields of a checklist output: summary, passed, n_failed, n_failed_critical, \
-checks[id=<check id>].detail.
-
-{NUMBER_RULES}"""
+CRITIC_SYSTEM_PROMPT = load_agent_prompt("cluster_critic")
 
 CLUSTER_CRITIC_SPEC = AgentSpec(
-    name=CRITIC, allowed_tools=("verify_numbers", "cluster_checklist"), system_prompt=CRITIC_SYSTEM_PROMPT
+    name=CRITIC, allowed_tools=("verify_numbers", "cluster_checklist", *PLAYBOOK_TOOLS), system_prompt=CRITIC_SYSTEM_PROMPT
 )
 
 

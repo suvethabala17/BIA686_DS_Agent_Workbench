@@ -52,10 +52,12 @@ from dsagent.core.context import ToolContext
 from dsagent.core.loading import infer_task_type
 from dsagent.core.metrics import get_metric
 from dsagent.core.plan import CLUSTERING_CHAIN, PRINCIPAL, STEP_OWNER, PlanError, validate_plan
+from dsagent.core.playbooks import load_agent_prompt
 from dsagent.core.refs import RefResolver
 from dsagent.core.state import Decision, EvidenceRef, GoalTarget, Plan, PlanStep, RunState, StepKind
 from dsagent.tools.clustering import PREPROCESSING_TEXT
 from dsagent.tools.critique import goal_target_status
+from dsagent.tools.playbooks import PLAYBOOK_TOOLS
 
 logger = logging.getLogger("dsagent.agents.principal")
 
@@ -82,29 +84,9 @@ PREDICTION_CHAIN: tuple[StepKind, ...] = (
 )
 _PREDICTION_TRIGGERS = {StepKind.features, StepKind.modeling, StepKind.tuning, StepKind.explain}
 
-SYSTEM_PROMPT = """You are the Principal (supervisor) of a data-science workbench with five specialists: \
-Data Auditor, Feature Engineer, Model Builder, Explainer, Critic. You plan the run, review findings and write \
-the executive summary. You never calculate numbers: tools do. Keep every text field short. Numbers (counts, \
-scores, shares) may appear only as {{ref:<output_id>.<path>}} placeholders; shares and proportions are stored \
-as fractions, so add |pct to show a percentage ({{ref:shap_global-020.top3_share|pct}} prints 45.2%; other \
-formats: |int, |round2). Column names are plain text and may be written as is.
+SYSTEM_PROMPT = load_agent_prompt("principal")
 
-Planning: use suggest_targets / detect_task_type / list_metrics_for_task ONLY for what the user did not \
-specify. Never override a target or metric the user gave. If the target is truly ambiguous, leave target null \
-and add a question; do not guess. Plan steps come from this closed list (the system fixes order and missing \
-prerequisites): profile, quality, features, modeling, tuning, explain, critique, final_evaluation, report. For \
-a prediction goal plan the full chain; for a pure data-audit goal only profile and quality. Submit with \
-submit_plan.
-
-Reviewing: for each finding decide: exclude_column (a column that must not be used for modeling, e.g. leakage, \
-an identifier, or a post-event field), keep_column (flagged but acceptable, say why) or note. Every critical \
-finding needs an explicit decision for its columns, except columns the system already excluded by policy \
-(leakage the tools measured, identifiers, constants): those stay excluded, and only an override_keep decision \
-with a real rationale can keep one. Each exclude/keep decision needs evidence (output_id, \
-field) copied from the finding's evidence list. Numbers in a rationale only as {{ref:<output_id>.<path>}} \
-placeholders. Submit with submit_review."""
-
-PRINCIPAL_SPEC = AgentSpec(name=PRINCIPAL, allowed_tools=PRINCIPAL_TOOLS, system_prompt=SYSTEM_PROMPT)
+PRINCIPAL_SPEC = AgentSpec(name=PRINCIPAL, allowed_tools=(*PRINCIPAL_TOOLS, *PLAYBOOK_TOOLS), system_prompt=SYSTEM_PROMPT)
 
 
 # ---- plan --------------------------------------------------------------------------------------------------
@@ -509,6 +491,13 @@ def report_facts(state: RunState, ctx: ToolContext) -> list[tuple[str, str, Any]
     )
     add("overfit severity of the chosen model", "overfit_gap", "severity", lambda o: o["severity"])
     add("most important feature", "shap_global", "top_feature", lambda o: o["top_feature"])
+    if not any(r.tool == "shap_global" and r.ok for r in state.tool_calls):  # SHAP fell back
+        add(
+            "most important input column (permutation importance)",
+            "permutation_importance",
+            "top_feature",
+            lambda o: o["top_feature"],
+        )
     add(
         "share of importance, top feature (use |pct)",
         "shap_global",

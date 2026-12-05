@@ -526,6 +526,41 @@ meaningful clusters". k-means is preferred unless a Gaussian mixture is clearly 
 The saved pipeline assigns new rows to a segment. Evaluation: `scripts/run_cluster_evals.py`
 (`evals/results/phase9-clustering/clustering.md`).
 
+### Phase 8 as built: playbooks, orchestrator policies, validation document
+
+**Playbooks (`playbooks/`, `core/playbooks.py`, `tools/playbooks.py`).** Every agent's system prompt is a
+Markdown file in `playbooks/agents/`. Situational playbooks in `playbooks/situations/` carry YAML front matter
+(`name`, `description`, `applies_to`, `trigger`, `priority`). A trigger is a small expression over facts taken
+from tool outputs and the goal (`imbalance_ratio > 3`, `goal_mentions("loan")`); it is parsed with `ast` and
+interpreted, never evaluated as Python, and an unknown fact never fires. The runtime appends matching bodies to
+the task of the agents they apply to, highest priority first, within a token cap, and records playbook, agent,
+trigger, reasons and evidence refs in `RunState.playbooks` and the trace. Agents with tools may also call
+`list_playbooks` and `read_playbook`. All files are validated when a run or the server starts. How to write one:
+[playbooks/README.md](../playbooks/README.md).
+
+**Orchestrator (`agents/orchestrator.py`, `config/orchestrator.yaml`).** The graph is unchanged and
+`route(state)` stays pure; what happens when a step fails is now a per-step policy: preconditions, attempts,
+backoff, timeout, an ordered list of fallbacks, then `skip` or `stop`.
+
+| Step | Fallbacks, in order | If all fail |
+|---|---|---|
+| plan, profile, quality, cluster, modeling, critique | Autopilot recipe | stop |
+| review | Autopilot recipe | skip |
+| features | Autopilot recipe, baseline features | skip is not allowed: stop |
+| tuning | Autopilot recipe, keep the best untuned model | skip |
+| explain | Autopilot recipe, permutation importance | skip |
+| report | fixed template | stop |
+| final evaluation | none, one attempt | stop |
+
+An LLM provider failure switches profile (`llm.on_provider_failure: switch_profile`, or `stop`). Every retry,
+fallback, skip, stop and profile switch is a `Recovery` in the RunState, an event in the trace, an amber entry in
+the dashboard and a row in the report's "What went wrong and how it was handled". Timeouts are cooperative: they
+are checked between LLM turns and tool calls, they do not kill a running tool.
+
+**Model validation document (`tools/validation.py`).** `render_validation_doc` writes
+`model_validation.md` / `.html` when a run ends, finished or not, from saved tool outputs and recorded decisions
+only. It is in the export bundle and behind the dashboard's *Validation doc* button.
+
 ## 5. LLM layer (`dsagent.llm`)
 
 - `config/llm.yaml` defines **profiles**: `claude_dev` (the default: every agent on `claude-haiku-5-5`), `claude`
@@ -617,7 +652,7 @@ for the MVP, and each item slots in behind an existing seam:
 - **Extra tuning parameters:** `min_child_samples`, learning rate, regularization, etc. in `validation_curve` and
   the Optuna search space.
 - **More Optuna plots:** slice and contour plots in `tools.tuning.optuna_plots`.
-- **More explainability:** SHAP dependence plots and permutation importance on CV folds.
+- **More explainability:** SHAP dependence plots.
 - **FastAPI backend** (`dsagent.api`): `POST /runs`, polling, artifact download, background worker.
 - **Docker sandbox** for LLM-generated code (required before any public deployment) and the deployment setup.
 - **A separate Reporter agent**, replacing the Principal-filled template once the report needs richer narrative.

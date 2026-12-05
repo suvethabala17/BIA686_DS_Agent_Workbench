@@ -1,0 +1,93 @@
+# What the orchestrator does around every step of a run. Code decides; no model is asked.
+# A snapshot is saved in each run's state.json. A step left out keeps the built-in default.
+#
+# For each step:
+#   preconditions  checked before the step starts: data_loaded, target_set, data_split, features_chosen,
+#                  models_compared, model_selected, clusters_chosen, critic_signoff.
+#                  An unmet one goes straight to on_exhausted, with the reason.
+#   max_attempts   tries of the step (null = limits.yaml agents.max_attempts_per_step)
+#   backoff_s      wait before the first retry; multiplied by backoff_factor each further time
+#   timeout_s      per attempt. Cooperative: checked between LLM requests and tool calls, a running tool is
+#                  not killed. null = no limit.
+#   fallbacks      tried in order once the attempts are used up:
+#                    autopilot               the fixed no-LLM recipe for that step
+#                    baseline_features       (features) the plain default feature spec
+#                    untuned_model           (tuning) keep the best model from the comparison
+#                    permutation_importance  (explain) explain without SHAP
+#                    template_report         (report) a fixed summary text filled from tool outputs
+#   on_exhausted   skip (only review, tuning, explain; a warning is recorded) | stop (with the reason)
+#
+# Every retry, fallback, skip and stop appears in the trace, the dashboard timeline and the report.
+
+llm:
+  # switch_profile: move to the next profile in llm.yaml fallback_order | stop: stop the run instead
+  on_provider_failure: switch_profile
+
+playbooks:
+  max_tokens_per_agent: 600     # situational playbook text added to one agent turn (~4 characters per token)
+
+steps:
+  plan:
+    preconditions: [data_loaded]
+    max_attempts: null
+    backoff_s: 2
+    timeout_s: 300
+    fallbacks: [autopilot]
+    on_exhausted: stop
+  profile:
+    preconditions: [data_loaded]
+    timeout_s: 600
+    fallbacks: [autopilot]
+    on_exhausted: stop
+  quality:
+    preconditions: [data_loaded]
+    timeout_s: 600
+    fallbacks: [autopilot]
+    on_exhausted: stop
+  review:                       # the Principal turns findings into decisions; policy exclusions apply anyway
+    preconditions: [data_loaded]
+    timeout_s: 300
+    fallbacks: [autopilot]
+    on_exhausted: skip
+  features:
+    preconditions: [target_set, data_split]
+    timeout_s: 900
+    fallbacks: [autopilot, baseline_features]
+    on_exhausted: stop
+  cluster:
+    preconditions: [data_loaded]
+    timeout_s: 1200
+    fallbacks: [autopilot]
+    on_exhausted: stop
+  modeling:
+    preconditions: [data_split, features_chosen]
+    timeout_s: 1200
+    fallbacks: [autopilot]
+    on_exhausted: stop
+  tuning:                       # if Optuna fails, the untuned best model is kept
+    preconditions: [models_compared]
+    timeout_s: 1500
+    fallbacks: [autopilot, untuned_model]
+    on_exhausted: skip
+  explain:                      # if SHAP fails, permutation importance
+    preconditions: [data_loaded]
+    timeout_s: 900
+    fallbacks: [autopilot, permutation_importance]
+    on_exhausted: skip
+  critique:
+    preconditions: [data_loaded]
+    timeout_s: 600
+    fallbacks: [autopilot]
+    on_exhausted: stop
+  final_evaluation:             # never retried: the held-out test split is read once
+    preconditions: [model_selected, critic_signoff]
+    max_attempts: 1
+    timeout_s: null
+    fallbacks: []
+    on_exhausted: stop
+  report:
+    preconditions: [data_loaded]
+    max_attempts: 1
+    timeout_s: 600
+    fallbacks: [template_report]
+    on_exhausted: stop

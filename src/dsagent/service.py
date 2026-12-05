@@ -781,6 +781,7 @@ class RunStatus(_M):
     error: str | None = None
     signed_off: bool = False
     notes: list[str] = Field(default_factory=list)  # policy exclusions, fallbacks, warnings so far
+    recoveries: list[dict[str, Any]] = Field(default_factory=list)  # what the orchestrator handled
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -963,6 +964,7 @@ def get_status(run_id: str, *, tool_limit: int = 60) -> RunStatus:
         error=(job.error if job and job.error else status.get("error")),
         signed_off=bool(state.critic_signoff) if state else False,
         notes=notes,
+        recoveries=[r.model_dump(mode="json") for r in state.recoveries] if state else [],
     )
 
 
@@ -1441,7 +1443,21 @@ def load_results(run_id: str) -> RunResults:
                     contributions=ex.get("top_contributions", []),
                 ).model_dump()
             )
+    # when SHAP could not run, the explain step falls back to permutation importance
+    pi = None if sg else outs.last("permutation_importance")
+    if pi:
+        sg = (
+            pi[0],
+            pi[1],
+            {
+                **pi[2],
+                "features": [
+                    {**f, "mean_abs_shap": f["importance"], "direction": None} for f in pi[2]["features"]
+                ],
+            },
+        )  # fmt: skip
     explain = {
+        "method": "permutation" if pi else "shap",
         "summary": sg[2].get("summary") if sg else None,
         "family": sg[2].get("family") if sg else None,
         "top_feature": sg[2].get("top_feature") if sg else None,
@@ -1487,6 +1503,8 @@ def load_results(run_id: str) -> RunResults:
         "report.md": paths.dir / "report.md",
         "report.html": paths.dir / "report.html",
         "state.json": paths.state_json,
+        "model_validation.md": paths.dir / "model_validation.md",
+        "model_validation.html": paths.dir / "model_validation.html",
     }
     report = {name: p.exists() for name, p in files.items()}
     usage = state.llm_usage or {}
@@ -1723,7 +1741,9 @@ def scored_file(run_id: str, name: str) -> Path | None:
 
 def read_run_file(run_id: str, name: str) -> bytes | None:
     """Bytes of ``report.md`` / ``report.html`` / ``state.json`` for a download button (None if absent)."""
-    if name not in ("report.md", "report.html", "state.json", "trace.jsonl"):
+    allowed = ("report.md", "report.html", "state.json", "trace.jsonl")
+    allowed += ("model_validation.md", "model_validation.html")
+    if name not in allowed:
         raise ServiceError(f"{name!r} is not a downloadable file")
     p = _paths(run_id).dir / name
     return p.read_bytes() if p.exists() else None

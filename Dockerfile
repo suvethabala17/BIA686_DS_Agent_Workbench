@@ -19,6 +19,7 @@ COPY pyproject.toml uv.lock README.md ./
 RUN uv sync --frozen --no-dev --no-install-project
 COPY src ./src
 COPY config ./config
+COPY playbooks ./playbooks
 COPY ui ./ui
 COPY scripts ./scripts
 RUN uv sync --frozen --no-dev

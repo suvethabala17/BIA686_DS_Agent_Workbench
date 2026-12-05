@@ -24,7 +24,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from dsagent.agents.auditor import prose_problems
 from dsagent.agents.clustering import CLUSTER_CRITIC_SPEC, cluster_checklists, cluster_critic_task
 from dsagent.agents.common import (
-    NUMBER_RULES,
     FindingDraft,
     add_findings,
     call_tool,
@@ -36,8 +35,10 @@ from dsagent.agents.common import (
 from dsagent.agents.runtime import AgentRuntime, AgentSpec, Submission, TurnResult
 from dsagent.core.context import ToolContext
 from dsagent.core.plan import CRITIC
+from dsagent.core.playbooks import load_agent_prompt
 from dsagent.core.refs import RefResolver
 from dsagent.core.state import PlanStep, RunState, StepKind
+from dsagent.tools.playbooks import PLAYBOOK_TOOLS
 
 logger = logging.getLogger("dsagent.agents.critic")
 
@@ -50,21 +51,7 @@ CRITIC_TOOLS: tuple[str, ...] = (
 )
 REOPENABLE: tuple[StepKind, ...] = (StepKind.features, StepKind.cluster, StepKind.modeling, StepKind.explain)
 
-SYSTEM_PROMPT = f"""You are the Critic of a data-science workbench: an adversarial reviewer. Three \
-deterministic checklists (number verification, leakage, methodology) have already been run by tools; you \
-interpret their results and decide. You never calculate anything.
-
-Verdicts: "sign_off" when the work is sound (never allowed while a CRITICAL check failed); "reopen" to send ONE \
-earlier step back (features, modeling or explain) with a reason when something fixable is wrong; "block" when a \
-critical check failed and cannot be fixed, or no reopen is left. A failing non-critical check is a caveat: \
-mention it, it does not block. Write 1-4 findings (category "critique"): what you checked, what failed or is \
-weak, and what the reader should be careful about. The held-out test evaluation is a later step: it runs \
-AFTER your sign-off, exactly once. So it having no result yet is expected, not a defect; judge only whether \
-the held-out split is still untouched and the evidence so far is sound. Cite ONLY these fields of a checklist output: summary, passed, n_failed, n_failed_critical, and checks[id=<check id>].detail (or .passed). Example: \
-{{{{ref:methodology_checklist-050.checks[id=baseline_beaten].detail}}}} or \
-{{{{ref:methodology_checklist-050.n_failed_critical}}}}.
-
-{NUMBER_RULES}"""
+SYSTEM_PROMPT = load_agent_prompt("critic")
 
 
 class CriticVerdict(BaseModel):
@@ -81,7 +68,7 @@ class CriticVerdict(BaseModel):
     findings: list[FindingDraft] = Field(min_length=1, max_length=5)
 
 
-CRITIC_SPEC = AgentSpec(name=CRITIC, allowed_tools=CRITIC_TOOLS, system_prompt=SYSTEM_PROMPT)
+CRITIC_SPEC = AgentSpec(name=CRITIC, allowed_tools=(*CRITIC_TOOLS, *PLAYBOOK_TOOLS), system_prompt=SYSTEM_PROMPT)
 
 
 def run_checklists(ctx: ToolContext) -> dict[str, tuple[str, dict[str, Any]]]:

@@ -1,0 +1,52 @@
+{
+ "dataset": "messy_adult",
+ "profile": "claude_dev",
+ "target": "income",
+ "task_type": "binary",
+ "status": "completed",
+ "run_id": "20261205-182449-f69d7a",
+ "seconds": 347.0,
+ "cost_usd": 0.0162,
+ "requests": 17,
+ "tokens": 86527,
+ "fallbacks": 0,
+ "stop_reason": "all runnable steps are done",
+ "signed_off": true,
+ "reopens": [],
+ "rows": 48842,
+ "cols": 17,
+ "coercions": [
+  "capital_gain_usd:numeric",
+  "capital_loss_usd:numeric",
+  "census_weight:numeric",
+  "work_time_pct:numeric",
+  "signup_date:datetime"
+ ],
+ "excluded": [
+  "customer_id"
+ ],
+ "policy_excluded": [
+  "customer_id"
+ ],
+ "warnings": [
+  "NA_TOKENS_AS_MISSING: Blank / 'N/A' / '?'-style cells were treated as missing in: occupation (917), capital_gain_usd (628), work_time_pct (348).",
+  "COERCED_TEXT_COLUMN: Column 'capital_gain_usd' held numbers stored as text (e.g. '$0.00', '$7,688.00', '$3,103.00'); converted 47898 values.",
+  "COERCED_TEXT_COLUMN: Column 'capital_loss_usd' held numbers stored as text (e.g. '$0', '($1,721)', '($1,876)'); converted 48842 values.",
+  "COERCED_TEXT_COLUMN: Column 'census_weight' held numbers stored as text (e.g. '226,802', '89,814', '336,951'); converted 48842 values.",
+  "COERCED_TEXT_COLUMN: Column 'work_time_pct' held numbers stored as text (e.g. '100.0%', '125.0%', '75.0%'); converted 48310 values.",
+  "COERCED_TEXT_COLUMN: Column 'signup_date' held dates stored as text (e.g. '2021-07-31', '2022-08-29', '09 Apr 2022'); converted 48842 values."
+ ],
+ "failed_tools": [],
+ "failed_steps": [],
+ "report": true,
+ "model_saved": true,
+ "metric": "roc_auc",
+ "family": "xgboost",
+ "cv_mean": 0.9281567193267465,
+ "cv_std": 0.002240632030687958,
+ "test_score": 0.9292979874497501,
+ "higher_is_better": true,
+ "naive_cv": 0.9280137207611027,
+ "naive_test": 0.9292679132190663,
+ "naive_seconds": 2.78
+}

@@ -43,16 +43,20 @@ import dsagent.tools.explain  # noqa: F401
 import dsagent.tools.export  # noqa: F401
 import dsagent.tools.features  # noqa: F401
 import dsagent.tools.modeling  # noqa: F401
+import dsagent.tools.playbooks  # noqa: F401
 import dsagent.tools.profiling  # noqa: F401
 import dsagent.tools.quality  # noqa: F401
 import dsagent.tools.reporting  # noqa: F401
 import dsagent.tools.scoring  # noqa: F401
 import dsagent.tools.tuning  # noqa: F401
+import dsagent.tools.validation  # noqa: F401
 from dsagent.agents.tracing import Tracer
 from dsagent.core.context import ToolContext
 from dsagent.core.outputs import TOOL_REGISTRY, ToolSpec
-from dsagent.core.state import RunState, RunWarning
+from dsagent.core.playbooks import Playbook, collect_facts, playbook_block, select_playbooks
+from dsagent.core.state import PlaybookLoad, Recovery, RunState, RunWarning
 from dsagent.llm import LLMAdapter, LLMUnavailableError
+from dsagent.tools.playbooks import PLAYBOOK_TOOLS
 
 logger = logging.getLogger("dsagent.agents.runtime")
 
@@ -65,6 +69,11 @@ class AgentSpec:
     name: str
     allowed_tools: tuple[str, ...]
     system_prompt: str
+    role: str = ""  # the name situational playbooks use in ``applies_to``; default: ``name``
+
+    @property
+    def playbook_role(self) -> str:
+        return self.role or self.name
 
 
 @dataclass
@@ -87,7 +96,7 @@ ArgHook = Callable[[str, dict[str, Any]], dict[str, Any]]
 @dataclass
 class TurnResult:
     ok: bool
-    stop_reason: str  # submitted | max_tool_calls | max_errors | llm_budget | llm_unavailable
+    stop_reason: str  # submitted | max_tool_calls | max_errors | llm_budget | llm_unavailable | timeout
     submitted: Any = None
     n_llm_calls: int = 0
     n_tool_calls: int = 0
@@ -287,10 +296,54 @@ _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 class AgentRuntime:
     """Runs one agent turn at a time (tool loop + structured submission) against an LLM adapter."""
 
-    def __init__(self, llm: LLMAdapter, state: RunState, tracer: Tracer) -> None:
+    reads_playbooks = True  # False: no model reads the text (autopilot); the selection is only recorded
+
+    def __init__(
+        self, llm: LLMAdapter, state: RunState, tracer: Tracer, playbooks: Sequence[Playbook] = ()
+    ) -> None:
         self.llm, self.state, self.tracer = llm, state, tracer
+        self.playbooks = list(playbooks)  # the situational playbooks the orchestrator may inject
+        self.deadline: float | None = None  # time.monotonic() limit of the current step attempt
         self._fixed: dict[str, Any] = {}
         self._hook: ArgHook | None = None
+
+    def _late(self) -> bool:
+        return self.deadline is not None and time.monotonic() > self.deadline
+
+    def load_playbooks_for(self, spec: AgentSpec, step: str, ctx: ToolContext) -> str:
+        """Evaluate the triggers (code, never a model), record what fired and why, and return the text to add
+        to this agent's task."""
+        if not self.playbooks:
+            return ""
+        selected = select_playbooks(
+            self.playbooks,
+            collect_facts(self.state, ctx.paths),
+            spec.playbook_role,
+            self.state.orchestrator.playbooks.max_tokens_per_agent,
+        )
+        for s in selected:
+            injected = s.injected and self.reads_playbooks
+            note = s.note or ("" if self.reads_playbooks else "autopilot: no model reads playbooks")
+            key = (s.playbook.name, spec.playbook_role, step, injected)
+            if any((p.name, p.agent, p.step, p.injected) == key for p in self.state.playbooks):
+                continue
+            load = PlaybookLoad(
+                name=s.playbook.name,
+                agent=spec.playbook_role,
+                step=step,
+                injected=injected,
+                trigger=s.playbook.trigger.text,
+                reasons=s.reasons,
+                evidence=s.refs,
+                tokens=s.playbook.tokens,
+                note=note,
+            )
+            self.state.playbooks.append(load)
+            self.tracer.event(
+                "playbook", agent=spec.name, step=step, name=load.name, injected=injected,
+                reasons=load.reasons, evidence=[f"{e.output_id}.{e.field}" for e in load.evidence], note=note,
+            )  # fmt: skip
+        return playbook_block(selected) if self.reads_playbooks else ""
 
     # ---- helpers ----
     @property
@@ -317,6 +370,17 @@ class AgentRuntime:
                     self.state.warnings.append(
                         RunWarning(code="LLM_FALLBACK", message=msg, source="dsagent.llm")
                     )
+                    if not ev.get("to"):  # nothing left to switch to: the step's policy handles it
+                        continue
+                    action = f"switched LLM profile from '{ev.get('from')}' to '{ev.get('to')}'"
+                    reason = str(ev.get("error") or "the provider failed")[:400]
+                    self.state.recoveries.append(
+                        Recovery(kind="profile_switch", step=step, agent=agent, action=action, reason=reason)
+                    )
+                    self.tracer.event(
+                        "recovery", recovery="profile_switch", step=step, step_id="", agent=agent,
+                        action=action, reason=reason, ok=True,
+                    )  # fmt: skip
 
     def _sync_usage(self) -> None:
         self.state.llm_usage = self.llm.usage.model_dump(exclude={"calls"})
@@ -344,6 +408,8 @@ class AgentRuntime:
         exchanges in full; older tool results shrink to their one-line summary; no single tool result exceeds
         ``max_tool_result_tokens``."""
         allowed = tuple(tools) if tools is not None else spec.allowed_tools
+        if allowed:  # a turn that uses tools may also look up playbooks; a one-shot turn already has them
+            allowed += tuple(t for t in PLAYBOOK_TOOLS if t in spec.allowed_tools and t not in allowed)
         outside = [t for t in allowed if t not in spec.allowed_tools]
         if outside:
             raise ValueError(f"{spec.name} is not allowed to use {outside}")
@@ -354,6 +420,8 @@ class AgentRuntime:
         self._fixed, self._hook = dict(fixed_args or {}), arg_hook
         schemas = [tool_schema(t, hide=self._fixed) for t in allowed]
         sub_schema = submission_schema(submission)
+        if block := self.load_playbooks_for(spec, step, ctx):
+            task = f"{task}\n\n{block}"
         older: dict[int, str] = {}  # message index -> one-line form of that tool result, used once it is old
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": spec.system_prompt},
@@ -364,6 +432,9 @@ class AgentRuntime:
         t_turn = time.perf_counter()
         try:
             for _ in range(lim.max_tool_calls_per_turn + lim.max_errors_per_turn + 3):
+                if self._late():
+                    res.stop_reason, res.error = "timeout", "the step's time limit was reached"
+                    break
                 if self.budget_exhausted():
                     res.stop_reason = "llm_budget"
                     res.error = f"LLM request budget of {lim.max_llm_requests_per_run} reached"
@@ -528,6 +599,8 @@ class AgentRuntime:
                 "not_allowed",
                 f"tool '{name}' is not available to {spec.name}. Available tools: {', '.join(allowed)}.",
             )
+        if self._late():
+            return reject("timeout", "the step's time limit was reached; the tool was not run.")
         if limit_hit:
             return reject("call_limit", "tool-call limit reached for this turn; submit your answer now.")
         try:

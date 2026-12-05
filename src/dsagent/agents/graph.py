@@ -6,13 +6,17 @@ Pipeline::
            -> feature_engineer -> model_builder (modeling, tuning) -> explainer -> critic
            -> ( reopen ONE step | final_evaluation ) -> report -> finish
 
+How a step is tried, timed out, retried, replaced by a fallback, skipped or stopped is set per step in
+``config/orchestrator.yaml`` and applied by ``agents/orchestrator.py``; the playbooks that apply to the run
+are chosen by their triggers and added to each agent's task by the runtime.
+
 ``route(state)`` is a PURE function of the RunState (plan step status, dependencies, attempts and budgets): no
 LLM, no keyword heuristics. It is the only thing deciding which node runs next; the graph just follows it. The
 Critic "reopens" a step simply by resetting statuses in the plan, so routing needs no special case: the same
 function sends the run back to the reopened step and forward again.
 
-Budgets enforced here (all from ``config/limits.yaml``, snapshotted in ``RunState.limits``): graph steps per
-run, attempts per plan step, LLM requests per run, reopens per run (``max_reopens``).
+Budgets enforced here (``config/limits.yaml``, snapshotted in ``RunState.limits``; per-step attempts may be
+overridden in ``RunState.orchestrator``): graph steps per run, attempts per plan step, LLM requests per run, reopens per run (``max_reopens``).
 
 Deviation from the architecture sketch: the LangGraph state is ``{"run": RunState}`` (one shared object),
 not the RunState fields themselves. Tools mutate and persist the RunState in place (outputs, ToolCallRecords,
@@ -26,7 +30,7 @@ import logging
 import time
 from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
@@ -39,9 +43,10 @@ from dsagent.agents.autopilot import AutopilotRuntime
 from dsagent.agents.clustering import run_cluster_step, run_segment_step
 from dsagent.agents.common import call_tool, drop_findings_by
 from dsagent.agents.critic import CRITIC_SPEC, failed_critical, run_critique_step
-from dsagent.agents.explainer import run_explain_step
+from dsagent.agents.explainer import explain_by_permutation, run_explain_step
 from dsagent.agents.feature_engineer import run_feature_step, use_baseline_spec
-from dsagent.agents.model_builder import run_modeling_step, run_tuning_step
+from dsagent.agents.model_builder import keep_untuned_model, run_modeling_step, run_tuning_step
+from dsagent.agents.orchestrator import Orchestrator, ensure_facts, record
 from dsagent.agents.principal import (
     PRINCIPAL_SPEC,
     draft_to_plan,
@@ -55,9 +60,10 @@ from dsagent.agents.principal import (
 )
 from dsagent.agents.runtime import AgentRuntime, TurnResult
 from dsagent.agents.tracing import Tracer
-from dsagent.core.config import RunLimits
+from dsagent.core.config import OrchestratorConfig, RunLimits, load_orchestrator
 from dsagent.core.context import ToolContext
 from dsagent.core.metrics import get_metric
+from dsagent.core.outputs import TOOL_REGISTRY
 from dsagent.core.paths import RunPaths
 from dsagent.core.plan import (
     CRITIC,
@@ -69,6 +75,7 @@ from dsagent.core.plan import (
     STEP_OWNER,
     reopen_chain,
 )
+from dsagent.core.playbooks import Playbook, validate_playbooks
 from dsagent.core.refs import RefError, RefResolver
 from dsagent.core.review import apply_review, needs_review, review_payload
 from dsagent.core.run import set_target_and_split, start_run
@@ -133,12 +140,11 @@ def next_runnable_step(state: RunState) -> PlanStep | None:
     if state.plan is None:
         return None
     status = {s.id: s.status for s in state.plan.steps}
-    cap = state.limits.agents.max_attempts_per_step
     for s in state.plan.steps:
         if (
             s.status in ("pending", "reopened")
-            and s.attempts < cap
-            and all(status.get(d) == "done" for d in s.depends_on)
+            and s.attempts < state.orchestrator.max_attempts(s.kind.value, state.limits)
+            and all(status.get(d) in ("done", "skipped") for d in s.depends_on)
         ):
             return s
     return None
@@ -225,6 +231,8 @@ class RunDeps:
     runs_root: Path
     raw_df: pl.DataFrame | None  # loaded frame, only until the split exists; never shown to an agent
     dataset_summary: str = ""
+    playbooks: list[Playbook] = field(default_factory=list)
+    sleep: Callable[[float], None] = time.sleep  # backoff between retries (tests pass a fake)
     _train: ToolContext | None = None
     _pre: ToolContext | None = None
 
@@ -336,26 +344,12 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
 
         return wrapped
 
-    def attempt(state: RunState, step: PlanStep, agent: str, run: Callable[[], TurnResult]) -> TurnResult:
-        """One attempt at a plan step: bookkeeping, error containment, and the attempt budget."""
-        step.status, step.attempts = "running", step.attempts + 1
-        try:
-            res = run()
-        except Exception as exc:  # noqa: BLE001 - a crashing step must not take the whole run down
-            logger.exception("step %s (%s) raised", step.id, step.kind.value)
-            res = TurnResult(ok=False, stop_reason="exception", error=f"{type(exc).__name__}: {exc}"[:300])
-        if res.ok:
-            step.status = "done"
-            return res
-        cap = state.limits.agents.max_attempts_per_step
-        step.status = "failed" if step.attempts >= cap else "pending"
-        _warn(
-            state,
-            "STEP_ATTEMPT_FAILED",
-            f"{step.id} ({step.kind.value}) attempt {step.attempts}/{cap} failed: {res.stop_reason}: {res.error}",
-            agent,
-        )
-        return res
+    orch = Orchestrator(
+        runtime=lambda: deps.runtime,
+        autopilot=lambda: AutopilotRuntime(deps.llm, deps.runtime.state, deps.tracer, deps.playbooks),
+        tracer=deps.tracer,
+        sleep=deps.sleep,
+    )
 
     def current_step(state: RunState, kinds: Collection[StepKind]) -> PlanStep:
         # the router only sends us to a node when its step is runnable
@@ -372,14 +366,21 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
         ctx = deps.ctx_for(state, "intake")
         out = profile_dataset(ctx, ProfileDatasetInput(top_k=3))
         deps.dataset_summary = out.summary
+        if ctx.scope != "pre_split":
+            ensure_facts(state, ctx)  # what the playbook triggers look at
 
     # ---- principal: plan ----
     def principal_plan(state: RunState) -> None:
-        ctx = deps.ctx_for(state, PRINCIPAL)
-        res, draft = plan_run(deps.runtime, state, ctx, ctx.df, deps.dataset_summary)
-        if draft is None:
-            state.stop_reason = f"planning failed ({res.stop_reason}): {res.error}"
-            return
+        holder: dict[str, Any] = {}
+
+        def run(runtime: AgentRuntime) -> TurnResult:
+            ctx = deps.ctx_for(state, PRINCIPAL)
+            res, holder["draft"] = plan_run(runtime, state, ctx, ctx.df, deps.dataset_summary)
+            return res
+
+        if not orch.turn(state, "plan", PRINCIPAL, run).ok:
+            return  # the policy has set the stop reason
+        draft = holder["draft"]
         plan = draft_to_plan(draft, clustering=state.is_clustering)
         if state.is_clustering:
             state.plan = plan
@@ -390,6 +391,7 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
         state.plan = plan
         if target is not None and state.dataset.split is None:
             deps.finish_split(state, target)
+            ensure_facts(state, deps.ctx_for(state, PRINCIPAL))
         task = state.dataset.task_type
         if state.goal.metric and task is not None:
             try:
@@ -403,11 +405,11 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
     def data_auditor(state: RunState) -> None:
         step = current_step(state, {StepKind.profile, StepKind.quality})
         ctx = deps.ctx_for(state, DATA_AUDITOR)
-        attempt(
+        orch.plan_step(
             state,
             step,
             DATA_AUDITOR,
-            lambda: run_audit_step(deps.runtime, state, step, ctx, deps.dataset_summary, battery=True),
+            lambda rt: run_audit_step(rt, state, step, ctx, deps.dataset_summary, battery=True),
         )
 
     # ---- principal: review the auditor's findings -> decisions ----
@@ -427,7 +429,7 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
         steps = pending_reviews(state)
         ctx = deps.ctx_for(state, PRINCIPAL)
         policy(state, ctx)  # BEFORE the Principal looks: the guarantee does not depend on its judgement
-        res = review_findings(deps.runtime, state, ctx)
+        res = orch.turn(state, "review", PRINCIPAL, lambda rt: review_findings(rt, state, ctx))
         state.reviewed_steps.extend(s.id for s in steps)  # reviewed once, even if the turn failed (no loops)
         if not res.ok:
             _warn(
@@ -473,19 +475,24 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
         ctx = deps.ctx_for(state, FEATURE_ENGINEER)
         policy(state, ctx)  # safety net: also holds if the review step never ran
         reason = reopen_reason_text(state, step, ctx) if step.attempts == 0 else None
-        res = attempt(
-            state, step, FEATURE_ENGINEER, lambda: run_feature_step(deps.runtime, state, step, ctx, reason)
-        )
-        if not res.ok and step.status == "failed":
-            # degrade gracefully: the plain baseline spec is always a valid feature set
+
+        def baseline_features() -> TurnResult:  # the plain baseline spec is always a valid feature set
             use_baseline_spec(state)
-            step.status = "done"
             _warn(
                 state,
                 "FEATURE_FALLBACK_BASELINE",
                 "The Feature Engineer could not finish; the plain baseline feature spec is used.",
                 FEATURE_ENGINEER,
             )
+            return TurnResult(ok=True, stop_reason="submitted")
+
+        orch.plan_step(
+            state,
+            step,
+            FEATURE_ENGINEER,
+            lambda rt: run_feature_step(rt, state, step, ctx, reason),
+            {"baseline_features": baseline_features},
+        )
 
     # ---- model builder: modeling, then tuning ----
     def model_builder(state: RunState) -> None:
@@ -494,14 +501,22 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
         runner = {StepKind.cluster: run_cluster_step, StepKind.modeling: run_modeling_step}.get(
             step.kind, run_tuning_step
         )
-        attempt(state, step, MODEL_BUILDER, lambda: runner(deps.runtime, state, step, ctx))
+        local = (
+            {"untuned_model": lambda: keep_untuned_model(state, ctx)} if step.kind == StepKind.tuning else {}
+        )
+        orch.plan_step(state, step, MODEL_BUILDER, lambda rt: runner(rt, state, step, ctx), local)
 
     # ---- explainer ----
     def explainer(state: RunState) -> None:
         step = current_step(state, {StepKind.explain})
         ctx = deps.ctx_for(state, EXPLAINER)
         runner = run_segment_step if state.is_clustering else run_explain_step
-        attempt(state, step, EXPLAINER, lambda: runner(deps.runtime, state, step, ctx))
+        local = (
+            {}
+            if state.is_clustering
+            else {"permutation_importance": lambda: explain_by_permutation(state, ctx)}
+        )
+        orch.plan_step(state, step, EXPLAINER, lambda rt: runner(rt, state, step, ctx), local)
 
     # ---- critic: checklists, then the verdict (sign off | reopen one step | block) ----
     def critic(state: RunState) -> None:
@@ -509,12 +524,12 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
         ctx = deps.ctx_for(state, CRITIC)
         holder: dict[str, Any] = {}
 
-        def run() -> TurnResult:
-            res, verdict, results = run_critique_step(deps.runtime, state, step, ctx)
+        def run(runtime: AgentRuntime) -> TurnResult:
+            res, verdict, results = run_critique_step(runtime, state, step, ctx)
             holder["verdict"], holder["results"] = verdict, results
             return res
 
-        res = attempt(state, step, CRITIC, run)
+        res = orch.plan_step(state, step, CRITIC, run)
         verdict = holder.get("verdict")
         if not res.ok or verdict is None:
             return
@@ -536,54 +551,75 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
         step = current_step(state, {StepKind.final_evaluation})
         ctx = deps.ctx_for(state, PRINCIPAL)
 
-        def run() -> TurnResult:
+        def extra(code: str, what: str, call: Callable[[], Any]) -> None:
+            """Saving the model and exporting code are extras: they never undo a finished evaluation."""
+            try:
+                call()
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("%s", what)
+                _warn(state, code, f"{what}: {exc}"[:300], PRINCIPAL)
+                record(
+                    state, deps.tracer, "skip", "final_evaluation", agent=PRINCIPAL, step_id=step.id,
+                    action=what, reason=f"{type(exc).__name__}: {exc}", warn=False,
+                )  # fmt: skip
+
+        def run(_: AgentRuntime) -> TurnResult:
             fe = run_final_evaluation(state, ctx)
             call_tool(ctx, CRITIC_SPEC, "leakage_checklist", stage="after_final")
-            try:  # saving the model is an extra: it must never undo a finished final evaluation
-                run_save_model(state, ctx, fe.output_id or "")
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("saving the final model failed")
-                _warn(
-                    state, "MODEL_SAVE_FAILED", f"The final model could not be saved: {exc}"[:300], PRINCIPAL
-                )
-            try:  # the code export is an extra too
-                run_export(state, ctx)
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("pipeline export failed")
-                _warn(state, "EXPORT_FAILED", f"pipeline.py could not be generated: {exc}"[:300], PRINCIPAL)
+            extra(
+                "MODEL_SAVE_FAILED",
+                "the final model could not be saved",
+                lambda: run_save_model(state, ctx, fe.output_id or ""),
+            )
+            extra("EXPORT_FAILED", "pipeline.py could not be generated", lambda: run_export(state, ctx))
             return TurnResult(ok=True, stop_reason="submitted")
 
-        res = attempt(state, step, PRINCIPAL, run)
-        if not res.ok:
-            # the test split may already be burned: never retry the final evaluation
-            step.status, step.attempts = "failed", state.limits.agents.max_attempts_per_step
-            state.stop_reason = f"The final evaluation failed: {res.error}"
+        # the policy never retries this step: the test split may already be burned
+        orch.plan_step(state, step, PRINCIPAL, run)
 
     # ---- report: the Principal fills the template ----
     def report(state: RunState) -> None:
         step = current_step(state, {StepKind.report})
         ctx = deps.ctx_for(state, PRINCIPAL)
+        failure: dict[str, str] = {}
 
-        def run() -> TurnResult:
-            res, narrative = write_report_narrative(deps.runtime, state, ctx)
-            if narrative is None:
-                _warn(
-                    state,
-                    "REPORT_TEXT_FALLBACK",
-                    f"The Principal's report text failed ({res.stop_reason}: {res.error}); a template summary is used.",
-                    PRINCIPAL,
-                )
-                narrative = fallback_narrative(state, ctx)
+        def render(narrative: Any) -> TurnResult:
             try:
                 call_tool(ctx, PRINCIPAL_SPEC, "render_report", **narrative.model_dump())
             except ReportError as exc:
                 return TurnResult(ok=False, stop_reason="report_error", error=str(exc)[:300])
             return TurnResult(ok=True, stop_reason="submitted")
 
-        attempt(state, step, PRINCIPAL, run)
+        def run(runtime: AgentRuntime) -> TurnResult:
+            res, narrative = write_report_narrative(runtime, state, ctx)
+            out = res if narrative is None else render(narrative)
+            if not out.ok:
+                failure["why"] = f"{out.stop_reason}: {out.error}"
+            return out
+
+        def template_report() -> TurnResult:
+            _warn(
+                state,
+                "REPORT_TEXT_FALLBACK",
+                f"The Principal's report text failed ({failure.get('why', 'not attempted')}); "
+                "a template summary is used.",
+                PRINCIPAL,
+            )
+            return render(fallback_narrative(state, ctx))
+
+        orch.plan_step(state, step, PRINCIPAL, run, {"template_report": template_report})
 
     def finish(state: RunState) -> None:
         state.stop_reason = describe_stop(state, implemented)
+        if state.plan is None or (state.dataset.split is None and state.dataset.unsplit_sha256 is None):
+            return  # nothing to validate yet
+        ctx = deps.ctx_for(state, PRINCIPAL)
+        try:
+            spec = TOOL_REGISTRY["render_validation_doc"]
+            spec.fn(ctx, spec.input_model())
+        except Exception as exc:  # noqa: BLE001 - the run's results stand without the document
+            logger.exception("the model validation document failed")
+            _warn(state, "VALIDATION_DOC_FAILED", f"{type(exc).__name__}: {exc}"[:300], PRINCIPAL)
 
     def router(gs: GraphState) -> str:
         return route(gs["run"], implemented)
@@ -667,7 +703,11 @@ class RunResult:
 
 
 def make_llm(
-    profile: str | None = None, *, run_id: str | None = None, enable_cache: bool | None = None, **kw: Any
+    profile: str | None = None,
+    *,
+    run_id: str | None = None,
+    enable_cache: bool | None = None,
+    **kw: Any,
 ) -> LLMAdapter:
     """The run's LLM adapter. ``profile`` (e.g. ``claude_dev``) becomes the default profile for every agent;
     ``None`` uses ``active_profile`` from ``config/llm.yaml``. ``enable_cache=False`` turns the response cache
@@ -682,6 +722,13 @@ def make_llm(
     return LLMAdapter(cfg, run_id=run_id, enable_cache=enable_cache, **kw)
 
 
+def apply_llm_policy(llm: LLMAdapter, orchestrator: OrchestratorConfig) -> None:
+    """``llm.on_provider_failure: stop`` leaves each role its assigned profile only: nothing to switch to.
+    It applies to an injected adapter too."""
+    if orchestrator.llm.on_provider_failure == "stop":
+        llm.config = llm.config.model_copy(update={"fallback_order": []})
+
+
 def _no_llm(**_: Any) -> Any:
     raise RuntimeError("autopilot never calls an LLM")
 
@@ -691,9 +738,9 @@ def is_autopilot(llm: LLMAdapter) -> bool:
     return cfg.profiles[cfg.active_profile].is_offline_recipe
 
 
-def _runtime(llm: LLMAdapter, state: RunState, tracer: Tracer) -> AgentRuntime:
+def _runtime(llm: LLMAdapter, state: RunState, tracer: Tracer, playbooks: list[Playbook]) -> AgentRuntime:
     cls = AutopilotRuntime if state.mode == "autopilot" else AgentRuntime
-    return cls(llm, state, tracer)
+    return cls(llm, state, tracer, playbooks)
 
 
 def run_agents(
@@ -713,12 +760,17 @@ def run_agents(
     enable_cache: bool | None = None,
     review_decisions: bool = False,
     task: str | None = None,
+    orchestrator: OrchestratorConfig | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> RunResult:
     """Load the data, then run the graph. ``llm`` lets tests inject an adapter around a scripted
     completion. ``review_decisions=True`` pauses after the Principal's review until a person answers
     (``resume_agents``); the pause is checkpointed to SQLite in the run folder."""
     t0 = time.perf_counter()
     runs_root = Path(runs_root)
+    # validated before anything is created: a bad playbook or policy file is an error, never a silent skip
+    playbooks = validate_playbooks()
+    orchestrator = orchestrator or load_orchestrator()
     state, df = start_run(
         data,
         goal=goal,
@@ -732,13 +784,16 @@ def run_agents(
         task=task,
     )
     state.review_decisions = review_decisions
+    state.orchestrator = orchestrator
     llm = llm or make_llm(profile, run_id=state.run_id, enable_cache=enable_cache)
+    apply_llm_policy(llm, orchestrator)
     if is_autopilot(llm):
         state.mode = "autopilot"
     tracer = Tracer(RunPaths.for_run(state.run_id, runs_root).trace_jsonl)
     deps = RunDeps(
-        llm=llm, tracer=tracer, runtime=_runtime(llm, state, tracer), runs_root=runs_root, raw_df=df
-    )
+        llm=llm, tracer=tracer, runtime=_runtime(llm, state, tracer, playbooks), runs_root=runs_root,
+        raw_df=df, playbooks=playbooks, sleep=sleep,
+    )  # fmt: skip
     if not review_decisions:  # the plain path: no checkpointer at all
         out = build_graph(deps, implemented).invoke({"run": state}, _graph_config(state))
         return _finish(out, llm, tracer, runs_root, t0)
@@ -769,13 +824,16 @@ def resume_agents(
     if not (paths.dir / CHECKPOINT_FILE).exists():
         raise ValueError(f"run {run_id} has no checkpoint to resume")
     saved = load_state(run_id, runs_root)
+    playbooks = validate_playbooks()
     llm = llm or make_llm(profile, run_id=run_id, enable_cache=enable_cache)
+    apply_llm_policy(llm, saved.orchestrator)
     if saved.llm_usage:  # budgets and cost carry on from before the pause
         llm.usage = UsageSummary.model_validate({**saved.llm_usage, "calls": []})
     tracer = Tracer(paths.trace_jsonl)
     deps = RunDeps(
-        llm=llm, tracer=tracer, runtime=_runtime(llm, saved, tracer), runs_root=runs_root, raw_df=None
-    )
+        llm=llm, tracer=tracer, runtime=_runtime(llm, saved, tracer, playbooks), runs_root=runs_root,
+        raw_df=None, playbooks=playbooks,
+    )  # fmt: skip
     with open_checkpointer(paths.dir) as saver:
         app = build_graph(deps, implemented, checkpointer=saver)
         cfg = _graph_config(saved)

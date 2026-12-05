@@ -150,6 +150,7 @@ def test_held_out_split_is_read_exactly_once_and_only_by_the_final_evaluation(fu
         "save_final_model",  # reuses the model the final evaluation refit; never reads the test split again
         "export_pipeline_code",
         "render_report",
+        "render_validation_doc",  # built from saved outputs only, after the run ends
     ]
     assert (root / "e2e" / "export" / "pipeline.py").exists()  # no test-split access needed for the export
     assert load_state("e2e", root).dataset.split.final_eval_done is True
@@ -450,12 +451,14 @@ def test_critic_blocks_when_the_policy_exclusion_is_missing_even_though_the_llm_
 
 def test_the_principal_cannot_quietly_keep_a_policy_excluded_column(keys, bench_dir, tmp_path):
     """keep_column on a policy exclusion is refused by the validator (the fake keeps trying), so the review
-    fails with a warning, but the column stays excluded and the run still completes."""
+    falls back to the autopilot recipe with a warning; the column stays excluded and the run completes."""
     brain = PipelineBrain(review="keep")
     res = go(bench_dir, tmp_path, brain)
     s = res.state
     assert s.excluded_columns() == [LEAK] and s.critic_signoff
-    assert any(w.code == "REVIEW_FAILED" for w in s.warnings)
+    assert any(r.step == "review" and r.kind == "fallback" and r.ok for r in s.recoveries)
+    assert any(w.code == "STEP_FALLBACK" for w in s.warnings)
+    assert not any(d.action == "override_keep" for d in s.decisions)
     told = "".join(m["content"] for kw in brain.requests for m in kw["messages"] if m["role"] == "tool")
     assert "excluded by policy" in told and "override_keep" in told
 

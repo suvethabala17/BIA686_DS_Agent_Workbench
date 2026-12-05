@@ -391,3 +391,11 @@ body.chat-open .tab .l,body.chat-open .btn .l{display:none}body.chat-open .tab .
 .seg-dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:7px}
 .chart.kchart{height:300px}
 .nowrap { white-space: nowrap; }
+/* what went wrong (amber timeline) and the playbooks page */
+.handled{margin:12px 0;padding:10px 16px;border-left:4px solid var(--amber)}
+.handled summary{cursor:pointer;font-weight:650;display:flex;gap:8px;align-items:center}
+.handled ul{list-style:none;margin:10px 0 2px;padding:0}.handled li{display:flex;gap:10px;padding:6px 0;border-top:1px solid var(--border)}
+.h-ico{display:inline-flex;align-items:center;justify-content:center;flex:none;width:20px;height:20px;border-radius:50%;font-weight:700;font-size:12px;background:rgba(245,181,68,.16);color:var(--amber);border:1px solid rgba(245,181,68,.55)}
+.h-why{overflow-wrap:anywhere}
+.pbook{margin:10px 0;padding:12px 16px}.pbook summary{cursor:pointer}.pbook code{font-family:var(--mono);font-size:12px}.pbook .prose{margin-top:8px;white-space:normal;overflow-wrap:anywhere}
+.pb-h{margin:20px 0 4px}

@@ -13,7 +13,6 @@ import logging
 from pydantic import BaseModel, ConfigDict, Field
 
 from dsagent.agents.common import (
-    NUMBER_RULES,
     FindingDraft,
     add_findings,
     call_tool,
@@ -23,22 +22,18 @@ from dsagent.agents.common import (
 from dsagent.agents.runtime import AgentRuntime, AgentSpec, Submission, TurnResult, compact_result
 from dsagent.core.context import ToolContext
 from dsagent.core.plan import EXPLAINER
+from dsagent.core.playbooks import load_agent_prompt
 from dsagent.core.refs import RefResolver
-from dsagent.core.state import PlanStep, RunState
+from dsagent.core.state import EvidenceRef, PlanStep, RunState
+from dsagent.tools.playbooks import PLAYBOOK_TOOLS
 
 logger = logging.getLogger("dsagent.agents.explainer")
 
-EXPLAIN_TOOLS: tuple[str, ...] = ("shap_global", "shap_local", "shap_bar", "shap_beeswarm")
+EXPLAIN_TOOLS: tuple[str, ...] = (
+    "shap_global", "shap_local", "shap_bar", "shap_beeswarm", "permutation_importance",
+)  # fmt: skip
 
-SYSTEM_PROMPT = f"""You are the Explainer of a data-science workbench. You explain the chosen model to a \
-business reader. The system has already run shap_global and shap_local on it and shows you the results with \
-their output ids; you need no tool calls, just call submit_explanation with 2-4 findings: which features matter \
-most and how concentrated the importance is (cite features[0].share and top3_share of the shap_global output), \
-what that means for the business in plain words (no SHAP jargon), and one example of an individual prediction \
-from shap_local. SHAP shows what the model relies on, not what causes the outcome; say so once. If a top \
-feature looks like it could only be known after the outcome, flag it.
-
-{NUMBER_RULES}"""
+SYSTEM_PROMPT = load_agent_prompt("explainer")
 
 
 class Explanation(BaseModel):
@@ -47,7 +42,7 @@ class Explanation(BaseModel):
     findings: list[FindingDraft] = Field(min_length=1, max_length=5)
 
 
-EXPLAIN_SPEC = AgentSpec(name=EXPLAINER, allowed_tools=EXPLAIN_TOOLS, system_prompt=SYSTEM_PROMPT)
+EXPLAIN_SPEC = AgentSpec(name=EXPLAINER, allowed_tools=(*EXPLAIN_TOOLS, *PLAYBOOK_TOOLS), system_prompt=SYSTEM_PROMPT)
 
 
 def selected_ref(state: RunState) -> str:
@@ -95,3 +90,23 @@ def run_explain_step(runtime: AgentRuntime, state: RunState, step: PlanStep, ctx
     if res.ok:
         add_findings(state, EXPLAINER, res.submitted.findings, "explain")
     return res
+
+
+def explain_by_permutation(state: RunState, ctx: ToolContext) -> TurnResult:
+    """Fallback for the explain step: permutation importance and a fixed finding filled from its output.
+    No SHAP and no LLM."""
+    out = call_tool(ctx, EXPLAIN_SPEC, "permutation_importance", cv_ref=selected_ref(state))
+    oid = out.output_id or ""
+    top = ", ".join(f"{{{{ref:{oid}.features[{i}].feature}}}}" for i in range(min(3, len(out.features))))
+    finding = FindingDraft(
+        severity="info",
+        title="What drives the predictions (permutation importance)",
+        detail=f"SHAP was not available, so inputs were ranked by how much the score drops when each is "
+        f"shuffled. The model relies most on {top}. The first carries "
+        f"{{{{ref:{oid}.features[0].share|pct}}}} of the total. This shows what the model uses, not what "
+        "causes the outcome.",
+        evidence=[EvidenceRef(output_id=oid, field="features[0].share")],
+    )
+    add_findings(state, EXPLAINER, [finding], "explain")
+    return TurnResult(ok=True, stop_reason="submitted")
+

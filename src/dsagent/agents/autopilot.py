@@ -703,6 +703,8 @@ WRITERS: dict[str, Callable[[_Run], Any]] = {
 class AutopilotRuntime(AgentRuntime):
     """An ``AgentRuntime`` whose turns are answered by the template writers above. Never calls the LLM."""
 
+    reads_playbooks = False
+
     def run_turn(
         self,
         spec: AgentSpec,
@@ -716,6 +718,7 @@ class AutopilotRuntime(AgentRuntime):
         arg_hook: Any = None,
     ) -> TurnResult:
         t0 = time.perf_counter()
+        self.load_playbooks_for(spec, step, ctx)  # records which ones apply to this run
         writer = WRITERS[submission.name]
         run = _Run(self, ctx)
         if submission.name == "submit_plan" and not self.state.is_clustering:

@@ -96,7 +96,10 @@ def test_start_poll_and_load_a_full_run(svc, bench_dir):
     assert names == ["verify_numbers", "leakage_checklist", "methodology_checklist", "leakage_after_final"]
     leak = next(c for c in res.critic["checklists"] if c["name"] == "leakage_checklist")
     assert any(c["id"] == "mandatory_exclusions_enforced" and c["passed"] for c in leak["checks"])
-    assert res.report == {"report.md": True, "report.html": True, "state.json": True}
+    assert res.report == {
+        "report.md": True, "report.html": True, "state.json": True,
+        "model_validation.md": True, "model_validation.html": True,
+    }  # fmt: skip
     assert res.logs["per_agent"] and res.logs["tool_calls"] and res.logs["totals"]["requests"] == st.requests
     assert any(e["type"] == "policy" for e in res.logs["events"])
 

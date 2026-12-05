@@ -26,7 +26,6 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from dsagent.agents.common import (
-    NUMBER_RULES,
     FindingDraft,
     add_findings,
     call_tool,
@@ -45,9 +44,11 @@ from dsagent.agents.runtime import (
 from dsagent.core.context import ToolContext
 from dsagent.core.outputs import load_output
 from dsagent.core.plan import MODEL_BUILDER
+from dsagent.core.playbooks import load_agent_prompt
 from dsagent.core.refs import RefResolver
-from dsagent.core.state import Experiment, PlanStep, RunState
+from dsagent.core.state import EvidenceRef, Experiment, PlanStep, RunState
 from dsagent.tools.modeling import get_cv
+from dsagent.tools.playbooks import PLAYBOOK_TOOLS
 
 logger = logging.getLogger("dsagent.agents.model_builder")
 
@@ -71,14 +72,7 @@ MODEL_TOOLS: tuple[str, ...] = (
 )
 TREE_FAMILIES = ("lightgbm", "xgboost", "random_forest")
 
-SYSTEM_PROMPT = f"""You are the Model Builder of a data-science workbench. The system has already run the \
-standard model-comparison / tuning tools for you (all calculations are done by tools; the feature set and metric \
-are fixed; all scores are cross-validation scores on the training split) and shows you their results with their \
-output ids. The model to carry forward is picked by the system itself (best by cross-validation, the simpler \
-model when within one standard error): the leaderboard reports it as selected_family. You interpret the results \
-and write findings; you do not need any more tool calls, just call the submit tool.
-
-{NUMBER_RULES}"""
+SYSTEM_PROMPT = load_agent_prompt("model_builder")
 
 MODELING_TASK = """STEP modeling. Results of the standard battery are below (baseline = dummy and linear models; \
 random forest, LightGBM and XGBoost; leaderboard; overfit check of the selected model). Call submit_modeling \
@@ -114,7 +108,7 @@ class ModelingReport(BaseModel):
     findings: list[FindingDraft] = Field(min_length=1, max_length=5)
 
 
-MODEL_SPEC = AgentSpec(name=MODEL_BUILDER, allowed_tools=MODEL_TOOLS, system_prompt=SYSTEM_PROMPT)
+MODEL_SPEC = AgentSpec(name=MODEL_BUILDER, allowed_tools=(*MODEL_TOOLS, *PLAYBOOK_TOOLS), system_prompt=SYSTEM_PROMPT)
 
 
 class ModelGuard:
@@ -408,6 +402,31 @@ def run_tuning_step(runtime: AgentRuntime, state: RunState, step: PlanStep, ctx:
             optuna_ref = load_tool_output(ctx, prev[-1].output_id).get("ref") if prev else None
         run_diagnostics(state, ctx, family=family, optuna_ref=optuna_ref)
     return res
+
+
+def keep_untuned_model(state: RunState, ctx: ToolContext) -> TurnResult:
+    """Fallback for the tuning step: rank only the models of the comparison, keep the selected one, run the
+    same checks on it and record why. No Optuna and no LLM."""
+    refs = [e.ref for e in state.experiments if e.ref]
+    if not refs:
+        raise ValueError("There is no compared model to keep; modeling must finish first.")
+    lb = call_tool(ctx, MODEL_SPEC, "leaderboard", refs=refs)
+    gap = call_tool(ctx, MODEL_SPEC, "overfit_gap", cv_ref=lb.selected_ref)
+    run_decision_checks(state, ctx, lb.selected_ref)
+    finding = FindingDraft(
+        severity="medium",
+        title="Tuning was not completed; the untuned model is kept",
+        detail=f"No tuned model is used. {{{{ref:{lb.output_id}.selection_reason}}}} "
+        f"{{{{ref:{gap.output_id}.explanation}}}}",
+        evidence=[
+            EvidenceRef(output_id=lb.output_id or "", field="selection_reason"),
+            EvidenceRef(output_id=gap.output_id or "", field="severity"),
+        ],
+    )
+    add_findings(state, MODEL_BUILDER, [finding], "tuning")
+    finalize_models(state, ctx)
+    run_diagnostics(state, ctx)
+    return TurnResult(ok=True, stop_reason="submitted")
 
 
 def run_diagnostics(

@@ -28,7 +28,8 @@ from fastapi.staticfiles import StaticFiles
 
 from dsagent import service
 from dsagent.api import views
-from dsagent.core.config import load_limits
+from dsagent.core.config import load_limits, load_orchestrator
+from dsagent.core.playbooks import validate_playbooks
 from dsagent.llm import load_llm_config
 from dsagent.service import ServiceError
 
@@ -92,6 +93,8 @@ def create_app(
     """Build the app. ``start_kwargs`` (tests) returns extra keyword arguments for ``service.start_run`` such as a
     fake ``llm`` and small ``limits``; ``review_kwargs`` the same for ``service.submit_review`` (a fake ``llm``)
     and ``chat_kwargs`` for ``service.send_chat``."""
+    validate_playbooks()  # a bad playbook or policy file stops the server with a clear message
+    load_orchestrator()
     app = FastAPI(title="DS Agent Workbench API", version="0.1.0")
     max_mb = load_limits().data.max_upload_mb
 
@@ -306,6 +309,20 @@ def create_app(
         if html is None:
             raise HTTPException(404, "this run has no report yet")
         return HTMLResponse(html.decode("utf-8"))
+
+    @app.get("/api/runs/{run_id}/validation")
+    def validation(run_id: str, format: str = "html") -> Response:  # noqa: A002
+        name = "model_validation.md" if format == "md" else "model_validation.html"
+        data = service.read_run_file(_key(run_id), name)
+        if data is None:
+            raise HTTPException(404, "this run has no model validation document")
+        if format == "md":
+            return Response(data, media_type="text/markdown; charset=utf-8")
+        return HTMLResponse(data.decode("utf-8"))
+
+    @app.get("/api/playbooks")
+    def playbooks(run_id: str | None = None) -> Response:
+        return _ok(views.playbooks_view(_key(run_id) if run_id else None))
 
     @app.get("/api/runs/{run_id}/bundle.zip")
     def bundle(run_id: str) -> Response:

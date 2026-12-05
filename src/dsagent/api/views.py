@@ -16,9 +16,12 @@ from typing import Any
 import polars as pl
 
 from dsagent import service
+from dsagent.agents.chat import MAX_QUESTIONS
+from dsagent.agents.feature_engineer import MAX_CANDIDATES
 from dsagent.api import plain
 from dsagent.core.display import family_label, name_families
 from dsagent.core.goals import with_parsed_targets
+from dsagent.core.playbooks import AGENT_PROMPT_KEYS, PlaybookError, load_agent_prompt, validate_playbooks
 from dsagent.core.state import RunState
 from dsagent.service import ServiceError
 from dsagent.tools.critique import goal_target_status
@@ -162,7 +165,7 @@ def team_status(st: service.RunStatus, state: RunState | None) -> list[dict[str,
                     status, badge = "warning", "no sign-off"
                 else:
                     badge = "signed off"
-        if status == "done" and warns.get(gid):
+        if status in ("done", "skipped") and warns.get(gid):
             status, badge = "warning", f"{warns[gid]} warning{'s' if warns[gid] != 1 else ''}"
         out.append(
             {
@@ -254,6 +257,24 @@ def _trace_event(e: dict[str, Any]) -> dict[str, Any] | None:
         cols = ", ".join(e.get("columns") or [])
         return {**base, "agent": "policy", "agent_label": "Policy (code)", "group": "guard", "kind": "policy",
                 "text": f"Leakage Guard blocked {cols}", "ok": True}  # fmt: skip
+    if typ == "recovery":
+        what = str(e.get("recovery", "")).replace("_", " ")
+        return {
+            **base,
+            "kind": "recovery",
+            "text": f"{what.capitalize()} ({e.get('step')}): {e.get('action')}",
+            "reason": e.get("reason"),
+            "ok": bool(e.get("ok", True)),
+        }
+    if typ == "playbook":
+        why = "; ".join(e.get("reasons") or [])
+        verb = "added to" if e.get("injected") else "matched for"
+        return {
+            **base,
+            "kind": "playbook",
+            "text": f"Playbook {e.get('name')} {verb} {base['agent_label']}: {why}",
+            "ok": True,
+        }
     if typ == "turn":
         return {
             **base,
@@ -571,6 +592,7 @@ def build_dashboard(run_key: str) -> dict[str, Any]:
     shap_total = ex.get("top3_share")
     diagnostics = {
         "shap": {
+            "method": ex.get("method", "shap"),
             "features": ex["features"][:15],
             "top_feature": ex.get("top_feature"),
             "top3_share": shap_total,
@@ -829,14 +851,14 @@ def pipeline_files(run_key: str) -> dict[str, Any] | None:
 
 
 def bundle_files(run_key: str) -> dict[str, bytes]:
-    """Name -> bytes for ``bundle.zip``: pipeline.py, requirements.txt, report.html, report.md, state.json
-    (whichever exist)."""
+    """Name -> bytes for ``bundle.zip``: pipeline.py, requirements.txt, report.html, report.md, state.json,
+    model_validation.html and .md (whichever exist)."""
     out: dict[str, bytes] = {}
     pipe = pipeline_files(run_key)
     if pipe:
         out["pipeline.py"] = pipe["pipeline.py"].encode("utf-8")
         out["requirements.txt"] = pipe["requirements.txt"].encode("utf-8")
-    for name in ("report.html", "report.md", "state.json"):
+    for name in ("report.html", "report.md", "state.json", "model_validation.html", "model_validation.md"):
         data = service.read_run_file(run_key, name)
         if data is not None:
             out[name] = data
@@ -867,6 +889,48 @@ def list_artifacts(run_key: str) -> list[dict[str, Any]]:
                 if p.is_file()
             ]
     return out
+
+
+# ======================================================================================================
+# playbooks
+# ======================================================================================================
+def playbooks_view(run_key: str | None = None) -> dict[str, Any]:
+    """Every situational playbook (and the agents' prompt files), and for a run which ones were loaded, for
+    whom and why."""
+    try:
+        books = validate_playbooks()
+        prompts = {
+            key: load_agent_prompt(key, max_candidates=MAX_CANDIDATES, max_questions=MAX_QUESTIONS)
+            for key in AGENT_PROMPT_KEYS
+        }
+    except PlaybookError as exc:
+        raise ServiceError(str(exc)) from None
+    run = None
+    if run_key:
+        state = service._read_state(service._paths(run_key))
+        if state is None:
+            raise ServiceError(f"run {run_key!r} has no readable state")
+        run = {
+            "run_key": run_key,
+            "goal": state.goal.text,
+            "dataset": state.dataset.filename,
+            "loaded": [p.model_dump(mode="json") for p in state.playbooks],
+        }
+    return {
+        "playbooks": [
+            {
+                "name": b.name,
+                "description": b.description,
+                "applies_to": list(b.applies_to),
+                "trigger": b.trigger.text,
+                "priority": b.priority,
+                "body": b.body,
+            }
+            for b in books
+        ],
+        "agents": [{"name": k, "body": v} for k, v in prompts.items()],
+        "run": run,
+    }
 
 
 # ======================================================================================================

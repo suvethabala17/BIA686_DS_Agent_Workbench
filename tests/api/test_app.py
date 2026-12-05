@@ -249,7 +249,10 @@ def test_bundle_zip_contents(client, rid):
     assert r.status_code == 200 and r.headers["content-type"] == "application/zip"
     assert "attachment" in r.headers["content-disposition"]
     z = zipfile.ZipFile(io.BytesIO(r.content))
-    assert sorted(z.namelist()) == ["pipeline.py", "report.html", "report.md", "requirements.txt", "state.json"]
+    assert sorted(z.namelist()) == [
+        "model_validation.html", "model_validation.md", "pipeline.py", "report.html", "report.md",
+        "requirements.txt", "state.json",
+    ]  # fmt: skip
     assert json.loads(z.read("state.json"))["run_id"] == rid
     assert b"Executive summary" in z.read("report.md") and b"<html" in z.read("report.html").lower()[:2000]
     ast.parse(z.read("pipeline.py").decode("utf-8"))
@@ -261,6 +264,25 @@ def test_report_endpoints(client, rid):
     assert html.status_code == 200 and "text/html" in html.headers["content-type"]
     md = client.get(f"/api/runs/{rid}/report", params={"format": "md"})
     assert md.status_code == 200 and md.text.startswith("# Data science report")
+
+
+def test_validation_document_endpoint(client, rid):
+    html = client.get(f"/api/runs/{rid}/validation")
+    assert html.status_code == 200 and "text/html" in html.headers["content-type"]
+    md = client.get(f"/api/runs/{rid}/validation", params={"format": "md"})
+    assert md.status_code == 200 and md.text.startswith("# Model validation document")
+    assert client.get("/api/runs/nope/validation").status_code == 404
+
+
+def test_playbooks_endpoint_lists_all_and_explains_a_run(client, rid):
+    plain = strict(client.get("/api/playbooks"))
+    assert plain["run"] is None and {"imbalanced_data", "small_data"} <= {b["name"] for b in plain["playbooks"]}
+    assert all(b["trigger"] and b["body"] and b["applies_to"] for b in plain["playbooks"])
+    assert {"principal", "critic", "chat"} <= {a["name"] for a in plain["agents"]}
+    run = strict(client.get("/api/playbooks", params={"run_id": rid}))["run"]
+    assert run["run_key"] == rid and run["goal"] == GOAL
+    assert all(p["reasons"] and p["trigger"] and p["agent"] for p in run["loaded"] if p["via"] == "trigger")
+    assert client.get("/api/playbooks", params={"run_id": "nope"}).status_code >= 400
 
 
 def test_past_runs_listing_and_eval_run_keys(client, rid, env):

@@ -38,6 +38,31 @@ class ReportError(RuntimeError):
     """The report cannot be rendered: an unresolved reference, or a bare number in LLM prose."""
 
 
+# warnings the "What went wrong" section already tells
+RECOVERY_WARNINGS = ("STEP_FALLBACK", "STEP_SKIPPED", "STEP_STOPPED")
+RECOVERY_LABELS = {
+    "retry": "Retry",
+    "fallback": "Fallback",
+    "skip": "Skipped",
+    "stop": "Run stopped",
+    "profile_switch": "LLM profile switch",
+}
+
+
+def recovery_rows(state: RunState) -> list[list[Any]]:
+    """One table row per thing the orchestrator had to handle (recorded by code, not by a model)."""
+    return [
+        [
+            RECOVERY_LABELS[r.kind] + ("" if r.ok else " (failed)"),
+            f"{r.step_id} ({r.step})" if r.step_id else r.step,
+            r.agent,
+            r.action,
+            r.reason,
+        ]
+        for r in state.recoveries
+    ]
+
+
 # ---- inputs / outputs ---------------------------------------------------------------------------------
 class RenderReportInput(ToolInput):
     executive_summary: str = Field(
@@ -204,6 +229,7 @@ class _Builder:
             self.choose_k_section()
             self.segments_section()
             self.cluster_critic_section()
+            self.recovery_section()
             self.stats_section()
             return
         self.header()
@@ -215,6 +241,7 @@ class _Builder:
         self.shap_section()
         self.final_section()
         self.critic_section()
+        self.recovery_section()
         self.stats_section()
 
     def header(self) -> None:
@@ -461,7 +488,7 @@ class _Builder:
                 + ". See the rationale in the decisions table and treat the results with caution.",
             )
         for w in s.warnings:
-            if w.code not in ("LLM_FALLBACK",):
+            if w.code not in ("LLM_FALLBACK", *RECOVERY_WARNINGS):
                 self.add("note", f"Warning [{w.code}]: {w.message}")
 
     def features_section(self) -> None:
@@ -582,12 +609,33 @@ class _Builder:
         self.chart(self.data.last("optuna_plots"), "history_figure", "Optuna optimization history")
         self.findings("model_builder", category="tuning")
 
+    def permutation_section(self) -> bool:
+        """The fallback explanation, when SHAP did not run."""
+        pi = self.data.last("permutation_importance")
+        if pi is None:
+            return False
+        o = pi.output
+        self.add("p", o["summary"])
+        self.add(
+            "table",
+            ["Input column", f"Drop in {o['metric']} when shuffled", "Share"],
+            [[f["feature"], fmt(f["importance"]), f"{f['share']:.1%}"] for f in o["features"][:10]],
+        )
+        return True
+
     def shap_section(self) -> None:
-        self.h2("What drives the predictions (SHAP)")
         sg = self.data.last("shap_global")
         if sg is None:
-            self.add("note", "No SHAP explanation was produced.")
+            if self.data.last("permutation_importance") is not None:
+                self.h2("What drives the predictions (permutation importance)")
+                self.add("note", "SHAP did not run for this model, so permutation importance is shown instead.")
+                self.permutation_section()
+                self.findings("explainer")
+            else:
+                self.h2("What drives the predictions (SHAP)")
+                self.add("note", "No explanation of the model was produced.")
             return
+        self.h2("What drives the predictions (SHAP)")
         o = sg.output
         self.add("p", o["summary"])
         self.add(
@@ -670,6 +718,14 @@ class _Builder:
                 ],
             )
         self.findings("critic", "Critic's findings (before final evaluation)")
+
+    def recovery_section(self) -> None:
+        self.h2("What went wrong and how it was handled")
+        rows = recovery_rows(self.s)
+        if not rows:
+            self.add("p", "Nothing needed handling: no retries, fallbacks, profile switches or skipped steps.")
+            return
+        self.add("table", ["What", "Step", "Agent", "How it was handled", "Why"], rows)
 
     def stats_section(self) -> None:
         self.h2("Run statistics")
@@ -802,7 +858,9 @@ def render_html(blocks: list[Block], title: str, plotly_js: str | None, plotly_v
                 f'(function(){{var f={payload};Plotly.newPlot("{div}",f.data,f.layout,{{responsive:true}});}})();'
             )
     lib = (
-        f"<script>{plotly_js}</script>"
+        ""
+        if not scripts
+        else f"<script>{plotly_js}</script>"
         if plotly_js
         else f'<script src="https://cdn.plot.ly/plotly-{plotly_version}.min.js"></script>'
     )

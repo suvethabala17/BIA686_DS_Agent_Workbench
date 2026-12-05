@@ -1,4 +1,4 @@
-"""Explainability: the right explainer per model family.
+"""Explainability: the right explainer per model family, and permutation importance when SHAP cannot run.
 
 - Tree models (random forest, LightGBM, XGBoost): ``shap.TreeExplainer``.
 - Linear models (logistic / ridge): exact interventional SHAP, ``coef * (x - mean(x_train))``. This is what
@@ -32,7 +32,15 @@ from dsagent.core.context import ToolContext
 from dsagent.core.outputs import ToolInput, ToolOutput, finite, tool
 from dsagent.tools.common import Row, sample_rows
 from dsagent.tools.features import feature_names
-from dsagent.tools.modeling import build_parts, fit_fold, get_cv, prepare, refit_full
+from dsagent.tools.modeling import (
+    build_parts,
+    fit_fold,
+    get_cv,
+    predict_parts,
+    prepare,
+    refit_full,
+    score_parts,
+)
 
 logger = logging.getLogger("dsagent.tools.explain")
 
@@ -330,3 +338,108 @@ def shap_local(ctx: ToolContext, inp: ShapLocalInput) -> ShapLocalOutput:
         class_label=label,
         explanations=out,
     )
+
+
+# ---- permutation_importance --------------------------------------------------------------------------
+class PermutationImportanceInput(ToolInput):
+    cv_ref: str = Field(description="Ref of the chosen train_cv / optuna_search result.")
+    n_repeats: int = Field(3, ge=1, le=20)
+    max_rows: int | None = Field(
+        None, ge=50, description="Held-out rows scored over all folds; ceiling: limits.explain.shap_max_rows."
+    )
+    seed: int | None = None
+
+
+class PermutationRow(Row):
+    feature: str  # an input column (not a transformed model feature)
+    importance: float  # mean drop of the primary metric when the column is shuffled (positive = it helps)
+    importance_std: float  # over folds and repeats
+    share: float  # of the total positive importance
+
+
+class PermutationImportanceOutput(ToolOutput):
+    cv_ref: str
+    family: str
+    metric: str
+    n_rows: int
+    n_features: int
+    n_repeats: int
+    top_feature: str
+    top3_share: float
+    features: list[PermutationRow]  # most important first, top 30
+    seconds: float
+
+
+@tool()
+def permutation_importance(ctx: ToolContext, inp: PermutationImportanceInput) -> PermutationImportanceOutput:
+    """Importance of each input column: how much the chosen model's CV score drops when the column is
+    shuffled in the rows a fold model did not train on. Works for any model family; used when SHAP cannot run.
+
+    TRAIN split only, out-of-fold, seeded. It says what the model relies on, not what causes the outcome.
+    """
+    t0 = time.perf_counter()
+    res = get_cv(ctx, inp.cv_ref)
+    prep = prepare(ctx, res.metric)
+    seed = ctx.seed if inp.seed is None else inp.seed
+    rng = np.random.default_rng(seed)
+    cap = ctx.limits.explain.shap_max_rows
+    per_fold = max(25, min(inp.max_rows or cap, cap) // max(1, len(res.plan.splits)))
+    pipe, est, rs = build_parts(prep, res.family, res.params, res.spec)
+    X_in = prep.X[rs.input_columns]
+    columns = list(rs.input_columns)
+    drops: dict[str, list[float]] = {c: [] for c in columns}
+    sign = 1.0 if res.higher_is_better else -1.0
+    n_rows = 0
+    for f, (tr, te) in enumerate(res.plan.splits):
+        if prep.n_classes and len(np.unique(prep.y[tr])) < prep.n_classes:
+            continue
+        te = te[sample_rows(len(te), per_fold, seed + f)]
+        p, m, _, Xt = fit_fold(prep, clone(pipe), est, X_in, tr, te)
+        rows = X_in.iloc[te]
+
+        def score(Z: np.ndarray, y: np.ndarray = prep.y[te], model=m) -> float:
+            label, pv = predict_parts(model, Z, prep.task_type, res.family)
+            return score_parts(prep.task_type, [res.metric], y, label, pv, prep.n_classes)[res.metric]
+
+        base = score(np.asarray(Xt, dtype=float))
+        if not np.isfinite(base):
+            continue
+        n_rows += len(te)
+        for col in columns:
+            for _ in range(inp.n_repeats):
+                shuffled = rows.copy()
+                shuffled[col] = rows[col].iloc[rng.permutation(len(rows))].set_axis(rows.index)
+                s = score(np.asarray(p.transform(shuffled), dtype=float))
+                if np.isfinite(s):
+                    drops[col].append(sign * (base - s))
+    if n_rows == 0:
+        raise ValueError("No fold could be scored, so permutation importance cannot be computed.")
+    mean = {c: float(np.mean(v)) if v else 0.0 for c, v in drops.items()}
+    total = sum(max(v, 0.0) for v in mean.values()) or 1.0
+    order = sorted(columns, key=lambda c: -mean[c])
+    rows_out = [
+        PermutationRow(
+            feature=c,
+            importance=mean[c],
+            importance_std=float(np.std(drops[c], ddof=1)) if len(drops[c]) > 1 else 0.0,
+            share=max(mean[c], 0.0) / total,
+        )
+        for c in order
+    ]
+    top3 = float(sum(r.share for r in rows_out[:3]))
+    return PermutationImportanceOutput(
+        summary=f"Permutation importance on {n_rows} out-of-fold train rows ({res.metric}): "
+        + ", ".join(f"{r.feature} ({r.share:.0%})" for r in rows_out[:3])
+        + f"; the top 3 carry {top3:.0%} of the total.",
+        cv_ref=res.ref,
+        family=res.family,
+        metric=res.metric,
+        n_rows=n_rows,
+        n_features=len(columns),
+        n_repeats=inp.n_repeats,
+        top_feature=rows_out[0].feature,
+        top3_share=top3,
+        features=rows_out[:30],
+        seconds=round(time.perf_counter() - t0, 2),
+    )
+

@@ -22,7 +22,6 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from dsagent.agents.common import (
-    NUMBER_RULES,
     FindingDraft,
     add_findings,
     call_tool,
@@ -33,9 +32,11 @@ from dsagent.agents.common import (
 from dsagent.agents.runtime import AgentRuntime, AgentSpec, Submission, ToolArgError, TurnResult
 from dsagent.core.context import ToolContext
 from dsagent.core.plan import FEATURE_ENGINEER
+from dsagent.core.playbooks import load_agent_prompt
 from dsagent.core.refs import RefResolver
 from dsagent.core.state import PlanStep, RunState
 from dsagent.tools.features import FeatureSpec, FeatureSpecError, spec_input_columns, with_exclusions
+from dsagent.tools.playbooks import PLAYBOOK_TOOLS
 
 logger = logging.getLogger("dsagent.agents.feature_engineer")
 
@@ -43,23 +44,7 @@ FE_TOOLS: tuple[str, ...] = ("validate_feature_spec", "evaluate_feature_set_cv",
 MAX_CANDIDATES = 2
 REFERENCE_FAMILY = "lightgbm"  # the reference model every spec is scored with
 
-SYSTEM_PROMPT = f"""You are the Feature Engineer of a data-science workbench. You design feature sets as a \
-declarative FeatureSpec (a JSON list of allowed transforms), never as code, and you judge them only by tool \
-results.
-
-FeatureSpec: {{"steps": [...], "auto_default": true}}. Step ops: drop, impute, scale, onehot, target_encode, \
-datetime_parts, log, ratio, interaction (ratio: numerator, denominator; interaction: columns). Defaults already \
-handle missing values, categories and dates, so propose only changes that could plausibly add signal: ratios or \
-interactions of numeric columns, log of skewed money/count columns, target_encode for a high-cardinality \
-categorical column. Excluded columns are removed from every spec by the system; do not use them.
-
-How to work: call evaluate_feature_set_cv with a candidate `spec` (call two candidates together in one reply). \
-The system compares it with the plain baseline spec on identical folds and reports `gain`, `se` (one standard \
-error) and `beats_compared`. Try at most {MAX_CANDIDATES} candidate specs. Then call submit_features: keep a \
-candidate (chosen_spec_id) ONLY if its result says beats_compared is true; otherwise leave chosen_spec_id \
-null (the baseline spec stays) and say so. Write 1-3 findings (category "feature").
-
-{NUMBER_RULES}"""
+SYSTEM_PROMPT = load_agent_prompt("feature_engineer", max_candidates=MAX_CANDIDATES)
 
 
 class FeatureChoice(BaseModel):
@@ -78,7 +63,7 @@ class FeatureChoice(BaseModel):
         return None if isinstance(v, str) and v.strip().lower() in ("", "null", "none", "baseline") else v
 
 
-FE_SPEC = AgentSpec(name=FEATURE_ENGINEER, allowed_tools=FE_TOOLS, system_prompt=SYSTEM_PROMPT)
+FE_SPEC = AgentSpec(name=FEATURE_ENGINEER, allowed_tools=(*FE_TOOLS, *PLAYBOOK_TOOLS), system_prompt=SYSTEM_PROMPT)
 
 
 def baseline_spec(state: RunState) -> FeatureSpec:

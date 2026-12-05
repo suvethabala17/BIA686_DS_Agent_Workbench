@@ -20,6 +20,7 @@
       <input type="checkbox" id="plainToggle"><span class="track"><span class="knob"></span></span><span class="toggle-label">Plain English</span>
     </label>
     <button class="btn ghost small" id="chatBtn" aria-expanded="false" aria-controls="chat" title="Ask about your data and results in plain words">&#128172; Chat</button>
+    <button class="btn ghost small" id="playbooksBtn" title="The written instructions the agents follow, and which ones a run used">Playbooks</button>
     <button class="btn ghost small" id="evalBtn" title="How well the workbench does on datasets with known problems">Evaluation</button>
     <div class="past"><button class="btn ghost small past-btn" id="pastBtn" title="Open a past run (times are in your local time zone)">Past runs <span class="caret">▾</span></button><div class="past-menu hidden" id="pastMenu"></div></div>
     <button class="btn small accent hidden" id="newBtn">+ New analysis</button>
@@ -39,6 +40,7 @@
         <div id="friendly"></div>
         <div class="kpis" id="kpis"></div>
         <div id="goalcheck"></div>
+        <div id="handled"></div>
         <div id="review"></div>
         <div id="simple"></div>
         <div class="tabs" id="tabs">
@@ -78,6 +80,7 @@
 <script src="flow.js"></script>
 <script src="cluster.js"></script>
 <script src="chat.js"></script>
+<script src="playbooks.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

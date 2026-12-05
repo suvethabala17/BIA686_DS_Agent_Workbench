@@ -1,0 +1,40 @@
+{
+ "dataset": "telco_churn",
+ "profile": "claude_dev",
+ "target": "Churn",
+ "task_type": "binary",
+ "status": "completed",
+ "run_id": "20261205-182211-f15072",
+ "seconds": 156.4,
+ "cost_usd": 0.0144,
+ "requests": 15,
+ "tokens": 75815,
+ "fallbacks": 0,
+ "stop_reason": "all runnable steps are done",
+ "signed_off": true,
+ "reopens": [],
+ "rows": 7043,
+ "cols": 20,
+ "coercions": [
+  "TotalCharges:numeric"
+ ],
+ "excluded": [],
+ "policy_excluded": [],
+ "warnings": [
+  "NA_TOKENS_AS_MISSING: Blank / 'N/A' / '?'-style cells were treated as missing in: TotalCharges (11).",
+  "COERCED_TEXT_COLUMN: Column 'TotalCharges' held numbers stored as text (e.g. '29.85', '1889.5', '108.15'); converted 7032 values."
+ ],
+ "failed_tools": [],
+ "failed_steps": [],
+ "report": true,
+ "model_saved": true,
+ "metric": "roc_auc",
+ "family": "xgboost",
+ "cv_mean": 0.850552420488681,
+ "cv_std": 0.009467105989031712,
+ "test_score": 0.8487883954635872,
+ "higher_is_better": true,
+ "naive_cv": 0.8353706242182479,
+ "naive_test": 0.8325376527422562,
+ "naive_seconds": 0.61
+}

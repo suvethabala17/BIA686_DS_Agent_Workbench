@@ -37,6 +37,12 @@ code checks every reference.
 - **You stay in charge.** With *Let me check which columns get excluded* ticked (the default), the run pauses after the
   audit so you can approve or override every exclusion before any model is trained. The pause is saved to disk,
   so a restart loses nothing.
+- **Auditable by design.** The agents' instructions are Markdown files in [playbooks/](playbooks/README.md).
+  Extra guidance (rare class, dates, small data, a lending or hiring goal, ...) is added by code when a trigger is
+  true, and the run records which, for whom and why. Every retry, fallback and skip is shown, with its reason.
+  Each run writes a **model validation document**: data, exclusions with evidence, method, performance, the
+  Critic's checklist, approvals, limitations and how to reproduce it
+  ([example](docs/examples/model_validation_leaky_churn.md)).
 - **A usable model.** The final pipeline (preprocessing + model) is saved with
   [skops](https://skops.readthedocs.io) and a model card. Upload a CSV in *Score New Data* to get predictions, the
   decision at the chosen threshold, and the top SHAP reasons for each row. The same is available at
@@ -130,6 +136,9 @@ flowchart LR
     T --> R[(runs/&lt;id&gt;/<br/>state, outputs, charts,<br/>model, report)]
 ```
 
+What happens when a step fails (retry, fall back, skip or stop) is set per step in
+[config/orchestrator.yaml](config/orchestrator.yaml).
+
 - **Principal** plans the run, reviews the audit, and fills in the report template. It is the only agent that
   may trigger the single held-out evaluation.
 - **Data Auditor**: profiling, data quality and leakage screens.
@@ -220,7 +229,7 @@ vendored JS so it works offline). Model and run settings live in `config/llm.yam
 
 ## Roadmap
 
-- CatBoost and HistGradientBoosting; more tuning parameters; SHAP dependence and permutation importance.
+- CatBoost and HistGradientBoosting; more tuning parameters; SHAP dependence plots.
 - Time-aware validation for forecasting goals, and grouped CV for repeated entities.
 - A sandboxed custom-transform step (subprocess now; Docker with no network before any public deployment).
 - Authentication and multi-user run isolation for a hosted version.

@@ -36,11 +36,13 @@ from dsagent.core.context import ToolContext
 from dsagent.core.loading import load_dataset
 from dsagent.core.outputs import load_output
 from dsagent.core.paths import RunPaths
+from dsagent.core.playbooks import load_agent_prompt
 from dsagent.core.refs import PLACEHOLDER_RE, RefError, RefResolver, _ref_from_match, format_with
 from dsagent.core.state import DatasetMeta, RunState, load_state, utcnow
 from dsagent.llm import LLMAdapter
 from dsagent.tools.chat import CHAT_ENV, ChatBackend, ChatEnv, exclusions, run_condition, run_facts
 from dsagent.tools.critique import names_for_run
+from dsagent.tools.playbooks import PLAYBOOK_TOOLS
 
 logger = logging.getLogger("dsagent.agents.chat")
 
@@ -73,32 +75,9 @@ DISABLED_REASON = (
     "messages. Pick an AI profile to chat."
 )
 
-SYSTEM_PROMPT = f"""You are the Chat assistant of a data-science workbench. You talk with a business user about \
-their data and runs. You work ONLY through your tools and what is shown to you; you never calculate, estimate or \
-remember numbers.
+SYSTEM_PROMPT = load_agent_prompt("chat", max_questions=MAX_QUESTIONS)
 
-Numbers (rows, scores, shares, thresholds) may appear in a reply ONLY as placeholders copied from the facts or \
-tool results: {{{{ref:<output_id>.<path>}}}}, with |pct for shares, rates, recall and precision, |round2 or |int \
-otherwise. Never type a digit yourself, not even to repeat the user's number (say "your recall target"). Column \
-names are plain text. If the answer is not in the facts or tool results, say that you do not have it, and offer \
-to run what would produce it (what_if, compare_runs, a new run). Never guess.
-
-Before starting a run: if the user named the column to predict, or clearly asked for segments / groups, start it \
-at once with start_run. If the target or task is ambiguous, look (inspect_dataset or suggest_targets) and ask ONE \
-short question such as "Is 'Churn' the column you want to predict?" (kind "question"; at most {MAX_QUESTIONS} \
-questions in all). After start_run, reply with kind "plan": ONE line saying what will be done, such as "Grouping your rows into \
-segments now." or "Predicting <target> now.". Name no other column: you do not know which ones the run will \
-use or leave out (its own checks decide).
-
-After a run: answer from the facts shown; use get_run_status, explain_finding or compare_runs for more. For \
-"what happens without X / with another metric / at another threshold" use what_if (a new run; the original is \
-not changed) and say it has started (kind "plan"). Columns excluded by policy cannot be brought back from chat: \
-say that the review step with a written reason is needed. Be brief and plain: at most four short sentences, and \
-never name your tools.
-
-Finish every reply by calling submit_reply."""
-
-CHAT_SPEC = AgentSpec(name=CHAT, allowed_tools=CHAT_TOOLS, system_prompt=SYSTEM_PROMPT)
+CHAT_SPEC = AgentSpec(name=CHAT, allowed_tools=(*CHAT_TOOLS, *PLAYBOOK_TOOLS), system_prompt=SYSTEM_PROMPT)
 
 
 class ChatDisabled(RuntimeError):

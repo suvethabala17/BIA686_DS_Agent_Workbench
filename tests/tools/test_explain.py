@@ -234,3 +234,15 @@ def test_explainability_never_touches_the_test_split(run_ctx, small_run):
     E.shap_global(run_ctx, E.ShapGlobalInput(cv_ref=a.ref))
     E.shap_local(run_ctx, E.ShapLocalInput(cv_ref=a.ref, k=2))
     assert small_run.dataset.split.final_eval_done is False
+
+
+def test_permutation_importance_finds_the_true_driver(train_ctx):
+    a = fit(train_ctx)
+    out = E.permutation_importance(train_ctx, E.PermutationImportanceInput(cv_ref=a.ref))
+    assert out.top_feature == "x"  # the only informative column in small_frame
+    assert [f.importance for f in out.features] == sorted((f.importance for f in out.features), reverse=True)
+    assert sum(f.share for f in out.features) == pytest.approx(1.0, abs=1e-6)
+    assert out.features[0].importance > 0.05 and out.metric == a.metric
+    assert {f.feature for f in out.features} == {"x", "cat", "flag"}  # input columns, not encoded ones
+    again = E.permutation_importance(train_ctx, E.PermutationImportanceInput(cv_ref=a.ref))
+    assert [f.importance for f in again.features] == [f.importance for f in out.features]  # seeded

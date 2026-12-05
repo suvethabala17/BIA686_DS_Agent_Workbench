@@ -19,7 +19,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from dsagent.core.config import RunLimits
+from dsagent.core.config import OrchestratorConfig, RunLimits
 from dsagent.core.paths import RunPaths
 
 Severity = Literal["info", "low", "medium", "high", "critical"]
@@ -271,6 +271,34 @@ class ToolCallRecord(_Model):
     error: str | None = None
 
 
+class PlaybookLoad(_Model):
+    """A situational playbook the orchestrator selected for an agent (or an agent asked to read), and why."""
+
+    name: str
+    agent: str
+    step: str = ""  # plan step id (or "plan" / "review")
+    via: Literal["trigger", "agent_read"] = "trigger"
+    injected: bool = True  # False: it fired but the text did not reach a model (see ``note``)
+    trigger: str = ""
+    reasons: list[str] = Field(default_factory=list)  # what made the trigger true, in words
+    evidence: list[EvidenceRef] = Field(default_factory=list)  # the tool-output fields behind the reasons
+    tokens: int = 0
+    note: str = ""
+
+
+class Recovery(_Model):
+    """Something went wrong and the orchestrator handled it: shown in the trace, timeline and report."""
+
+    kind: Literal["retry", "fallback", "skip", "stop", "profile_switch"]
+    step: str  # step key: "features", "tuning", ... ("llm" calls keep the step that was running)
+    step_id: str = ""
+    agent: str = ""
+    action: str  # what was done, in plain words
+    reason: str  # why
+    ok: bool = True  # False: this fallback was tried and failed too
+    at: datetime = Field(default_factory=utcnow)
+
+
 class RunState(_Model):
     run_id: str
     created_at: datetime
@@ -298,6 +326,9 @@ class RunState(_Model):
     parent_run_id: str | None = None  # set on a what-if child run; the parent is never modified
     whatif: str | None = None  # plain-words description of the change a child run makes
     reopens: list[Reopen] = Field(default_factory=list)  # steps the Critic sent back (max_reopens)
+    playbooks: list[PlaybookLoad] = Field(default_factory=list)
+    recoveries: list[Recovery] = Field(default_factory=list)
+    orchestrator: OrchestratorConfig = Field(default_factory=OrchestratorConfig)  # snapshot of the policies
     llm_usage: dict[str, Any] | None = None  # UsageSummary.model_dump() from dsagent.llm
     limits: RunLimits
 

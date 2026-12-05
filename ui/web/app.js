@@ -124,7 +124,7 @@ function selectRun(key) {
   clearTimeout(S.timer);
   S.goalShown = false;
   Object.assign(S, { view: "run", simpleScore: false, runKey: key, status: null, results: null, events: [], seen: new Set(), cursor: "0.0", sig: "", filter: null, drawer: null, thr: null, curveIdx: 0, card: undefined, scored: null, review: null, reviewAns: {}, reviewErr: null });
-  $("#review").innerHTML = "";
+  $("#review").innerHTML = ""; $("#handled").innerHTML = "";
   render(); tick(); syncChat();
 }
 
@@ -143,7 +143,7 @@ async function tick() {
     renderTeam(); renderLog(); renderBusy(); renderDrawer();
     // just after Run there is nothing saved yet: ask for results once a step has finished (or the run ended)
     if (sig !== S.sig && (st.progress.done > 0 || st.done)) { S.sig = sig; await loadResults(); }
-    if (S.view === "run") { renderLayout(); renderFriendly(); }
+    if (S.view === "run") { renderLayout(); renderFriendly(); renderHandled(); }
     await renderReview();
     if (st.done) { loadRuns(); return; }
   } catch (e) { notice(e.message); return; }
@@ -182,6 +182,7 @@ function evHtml(e, withMeta = true) {
   if (e.kind === "llm") { meta.push(e.model || "", isNum(e.tokens_in) ? `${int(e.tokens_in)}→${int(e.tokens_out)} tok` : "", e.cost_usd != null ? usd(e.cost_usd, 4) : "", isNum(e.seconds) ? e.seconds.toFixed(1) + "s" : ""); }
   else if (isNum(e.seconds)) meta.push(e.seconds.toFixed(2) + "s");
   const cls = e.ok === false ? "bad" : e.kind === "node" || e.kind === "policy" ? "node" : e.kind === "warn" ? "warn" : "";
+  if (e.kind === "recovery") return `<div class="ev warn" title="${esc(e.reason || "")}"><span class="ts">${timeOf(e.ts)}</span><span class="tag t-${e.group || "system"}">${esc(TEAM_LABEL[e.group] || e.agent_label || "System")}</span><span class="tx">⚠ ${esc(e.text)}${e.reason ? ` — ${esc(e.reason)}` : ""}</span></div>`;
   const tx = e.kind === "tool" ? `⚙ ${esc(e.text)}${e.ok === false ? " failed" : ""}` : e.kind === "llm" ? `✦ ${esc(e.text)}` : esc(e.text);
   return `<div class="ev ${cls}"><span class="ts">${timeOf(e.ts)}</span><span class="tag t-${e.group || "system"}">${esc(TEAM_LABEL[e.group] || e.agent_label || "System")}</span><span class="tx ${e.kind === "llm" || e.kind === "turn" || e.kind === "submit" ? "dim" : ""}">${tx}</span>${withMeta ? `<span class="meta">${meta.filter(Boolean).join(" · ")}</span>` : ""}</div>`;
 }
@@ -255,7 +256,10 @@ function renderRunHead() {
     : run.llm_cache === true ? `<span class="chip mute" title="Some LLM answers may have come from the development cache, so timings can be shorter than a fresh run.">cached LLM responses</span>` : "";
   const child = r.whatif ? `<button class="chip warn linkchip" data-open-run="${esc(r.whatif.parent_run_id)}" title="A new run made from another one; judged by cross-validation only. Click to open the original.">What-if: ${esc(r.whatif.change || "")} · open original</button>` : "";
   const kids = (r.what_ifs || []).slice(-2).map(k => `<button class="chip info linkchip" data-open-run="${esc(k.run_id)}" title="A what-if run made from this one">what-if: ${esc(k.change)} →</button>`).join("");
-  el.innerHTML = `<span class="rh-goal" title="${esc(run.goal || "")}">“${esc(run.goal || "")}”</span><span class="rh-meta">${esc(localWhen(run.created_at))}${st && st.state !== "finished" ? ` · ${esc(st.state.replace(/_/g, " "))}` : ""}</span>${mode}${cache}${child}${kids}<span class="spacer"></span><button class="btn small ${S.full ? "ghost" : "primary"}" data-full>${S.full ? "← Simple view" : "Show full analysis"}</button>`;
+  const doc = r.downloads && r.downloads["model_validation.html"]
+    ? `<a class="btn small ghost" target="_blank" href="/api/runs/${S.runKey}/validation" title="Everything a reviewer needs to audit this run">Validation doc</a>`
+    : `<button class="btn small ghost" disabled title="Written when the run ends (runs made before this feature have none)">Validation doc</button>`;
+  el.innerHTML = `<span class="rh-goal" title="${esc(run.goal || "")}">“${esc(run.goal || "")}”</span><span class="rh-meta">${esc(localWhen(run.created_at))}${st && st.state !== "finished" ? ` · ${esc(st.state.replace(/_/g, " "))}` : ""}</span>${mode}${cache}${child}${kids}<span class="spacer"></span><button class="btn small ghost" data-playbooks title="Which playbooks this run used, and why">Playbooks used</button>${doc}<button class="btn small ${S.full ? "ghost" : "primary"}" data-full>${S.full ? "← Simple view" : "Show full analysis"}</button>`;
 }
 function renderGoalCheck() {
   const el = $("#goalcheck");
@@ -313,6 +317,7 @@ function renderPanel() {
   const r = S.results;
   document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === S.tab));
   if (S.view === "eval") return renderEval();
+  if (S.view === "playbooks") return renderPlaybooks();
   if (S.view !== "run") return;
   if (!S.full) { if (S.simpleScore && r) renderScore(r, $("#simpleScore")); return; }
   if (!r) { p.innerHTML = waiting("Loading…"); return; }
@@ -457,7 +462,7 @@ function renderDiag(r, p) {
   const treeNote = cv && champ && !TREES.includes(champ) && TREES.includes(cv.family)
     ? `<div class="tune-note span2">ⓘ Tuning diagnostics shown for the best tree model (${esc(lower(title(cv.family)))}); the simpler ${esc(lower(title(champ)))} model still won on cross-validation.</div>` : "";
   p.innerHTML = `<div class="grid2">
-    ${gcard("Global feature importance (SHAP)", r.tips.chart_shap, sh.features.length ? `${shapLegend}<div id="c_shap" class="chart tall"></div>` : waiting("Appears when the Explainer finishes."), { plain: "What drives the predictions", sub: sh.class_label != null ? `Explaining the model's score for class <span class="mono">${esc(sh.class_label)}</span>` : "" })}
+    ${gcard(sh.method === "permutation" ? "Feature importance (permutation; SHAP did not run)" : "Global feature importance (SHAP)", r.tips.chart_shap, sh.features.length ? `${shapLegend}<div id="c_shap" class="chart tall"></div>` : waiting("Appears when the Explainer finishes."), { plain: "What drives the predictions", sub: sh.class_label != null ? `Explaining the model's score for class <span class="mono">${esc(sh.class_label)}</span>` : "" })}
     ${gcard("Why individual predictions came out as they did", "Each line explains one held-out-in-fold row: which inputs pushed its score toward or away from the outcome. Values come from the SHAP tool.", local.length ? local.slice(0, 3).map(x => `<div class="sev local"><div><h5>Row ${esc(x.row_index)}</h5><p>${esc(x.sentence)}</p></div></div>`).join("") : waiting("Appears when the Explainer finishes."), { plain: "Examples, in words", noCap: true })}
     ${treeNote}
     ${gcard("Validation curve", tuneTip, cv ? `<div id="c_curve" class="chart tall"></div>${cv.tip ? `<div class="reco"><b>Recommendation:</b> ${esc(cv.tip)}</div>` : ""}${cv.reason ? `<div class="mini" style="margin-top:8px">${esc(cv.reason)}</div>` : ""}` : waiting("Appears when the Model Builder has tuned the model."), { plain: "How complex should the model be?", right: seg, noCap: true, sub: cv ? `${esc(title(cv.family))} · ${esc(cv.param)} · ★ = recommended` : "" }) }
@@ -618,16 +623,16 @@ function renderLayout() {
   const running = run && !!(S.status && (!S.status.done || S.status.state === "awaiting_review"));  // paused is not finished
   $("#welcome").classList.toggle("hidden", v !== "welcome");
   $("#setup").classList.toggle("hidden", v !== "setup");
-  $("#dash").classList.toggle("hidden", !(run || v === "eval"));
+  $("#dash").classList.toggle("hidden", !(run || v === "eval" || v === "playbooks"));
   $("#team").classList.toggle("hidden", !full);
   $("#logWrap").classList.toggle("hidden", !(full || running));
-  for (const id of ["runhead", "kpis", "goalcheck", "review"]) $("#" + id).classList.toggle("hidden", !run);
+  for (const id of ["runhead", "kpis", "goalcheck", "handled", "review"]) $("#" + id).classList.toggle("hidden", !run);
   const failed = run && S.status && S.status.state === "failed";
   if (run && !full && (running || failed)) { $("#kpis").classList.add("hidden"); $("#goalcheck").classList.add("hidden"); }
   $("#friendly").classList.toggle("hidden", !(run && !full));
   $("#simple").classList.toggle("hidden", !(run && !full) || running || !!failed);
   $("#tabs").classList.toggle("hidden", !full);
-  $("#panel").classList.toggle("hidden", !(full || v === "eval"));
+  $("#panel").classList.toggle("hidden", !(full || v === "eval" || v === "playbooks"));
   $("#newBtn").classList.toggle("hidden", v === "welcome");
   document.body.classList.toggle("full", full);
 }
@@ -635,14 +640,14 @@ function render() {
   renderLayout(); renderTabs(); renderPill(); renderBusy(); renderPast(); syncChat(); renderChat();
   if (S.view === "welcome") return renderWelcome();
   if (S.view === "setup") return renderSetup();
-  if (S.view === "eval") return renderPanel();
-  renderTeam(); renderLog(); renderKpis(); renderFriendly(); renderSimple(); renderBundle(); renderDrawer(); renderPanel();
+  if (S.view === "eval" || S.view === "playbooks") return renderPanel();
+  renderTeam(); renderLog(); renderKpis(); renderHandled(); renderFriendly(); renderSimple(); renderBundle(); renderDrawer(); renderPanel();
 }
 /* leave the current run (polling stops; the run itself keeps going on the server) */
 function leaveRun(view) {
   clearTimeout(S.timer);
   Object.assign(S, { view, runKey: null, status: null, results: null, events: [], seen: new Set(), filter: null, drawer: null, review: null });
-  $("#review").innerHTML = ""; $("#panel").innerHTML = ""; $("#simple").innerHTML = "";
+  $("#review").innerHTML = ""; $("#panel").innerHTML = ""; $("#simple").innerHTML = ""; $("#handled").innerHTML = "";
   renderDrawer();
 }
 function goHome() { leaveRun("welcome"); S.flow = null; S.samplesOpen = false; notice(""); history.replaceState(null, "", location.pathname); loadRuns(); render(); }
@@ -665,6 +670,7 @@ document.addEventListener("click", e => {
   if (other) { selectRun(other.dataset.openRun); return; }
   if (flowClick(t)) return;
   if (t.closest("[data-full]")) { setFull(!S.full); return; }
+  if (t.closest("[data-playbooks]")) { openPlaybooks(S.runKey); return; }
   const ag = t.closest("[data-agent]");
   if (ag) { const id = ag.dataset.agent; if (S.filter === id) { S.filter = null; S.drawer = null; } else { S.filter = id; S.drawer = id; } renderTeam(); renderLog(); renderDrawer(); return; }
   if (t.closest("[data-close]")) { S.drawer = null; renderDrawer(); return; }
@@ -695,7 +701,7 @@ document.addEventListener("focusin", e => { const i = e.target.closest(".ibtn");
 document.addEventListener("focusout", () => tip.classList.add("hidden"));
 
 $("#plainToggle").onchange = e => { S.plain = e.target.checked; document.body.classList.toggle("plain", S.plain); try { localStorage.setItem("plain", S.plain ? "1" : "0"); } catch { /* ignore */ } render(); };
-$("#homeBtn").onclick = goHome; $("#newBtn").onclick = goHome; $("#evalBtn").onclick = openEval;
+$("#homeBtn").onclick = goHome; $("#newBtn").onclick = goHome; $("#evalBtn").onclick = openEval; $("#playbooksBtn").onclick = () => openPlaybooks(S.runKey || S.pbRun);
 $("#fileInput").onchange = e => { onUpload(e.target.files[0]); e.target.value = ""; };
 function setLog(open) {
   $("#logWrap").classList.toggle("collapsed", !open);
@@ -738,6 +744,7 @@ window.addEventListener("resize", () => { document.querySelectorAll(".chart").fo
   if (hp.get("chat") === "1") setChat(true);
   if (hp.get("run")) { selectRun(hp.get("run")); if (hp.get("agent")) { S.filter = S.drawer = hp.get("agent"); } }
   else if (hp.get("view") === "eval" || hp.get("tab") === "eval") openEval();
+  else if (hp.get("view") === "playbooks") openPlaybooks(hp.get("for"));
   else if (hp.get("sample")) pickBenchmark(hp.get("sample"));
   else if (S.view === "welcome") { if (hp.get("samples") === "1") S.samplesOpen = true; render(); syncChat(true); }  // do not close a picker already opened
 })();
