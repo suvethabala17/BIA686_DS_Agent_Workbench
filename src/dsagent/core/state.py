@@ -246,6 +246,7 @@ class Reopen(_Model):
     step_id: str
     kind: StepKind
     reason: str
+    evidence: list[EvidenceRef] = Field(default_factory=list)  # what the Critic cited for the reopen
     tool_call_index: int = (
         0  # len(state.tool_calls) when it happened: evidence after it is the "current pass"
     )

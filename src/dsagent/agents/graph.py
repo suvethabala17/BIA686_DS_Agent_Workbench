@@ -41,7 +41,7 @@ from langgraph.types import Command, interrupt
 from dsagent.agents.auditor import run_audit_step
 from dsagent.agents.autopilot import AutopilotRuntime
 from dsagent.agents.clustering import run_cluster_step, run_segment_step
-from dsagent.agents.common import call_tool, drop_findings_by
+from dsagent.agents.common import call_tool, drop_findings_by, reopen_note
 from dsagent.agents.critic import CRITIC_SPEC, failed_critical, run_critique_step
 from dsagent.agents.explainer import explain_by_permutation, run_explain_step
 from dsagent.agents.feature_engineer import run_feature_step, use_baseline_spec
@@ -81,6 +81,7 @@ from dsagent.core.review import apply_review, needs_review, review_payload
 from dsagent.core.run import set_target_and_split, start_run
 from dsagent.core.splitting import save_unsplit
 from dsagent.core.state import (
+    EvidenceRef,
     HumanReview,
     PlanStep,
     Reopen,
@@ -294,17 +295,23 @@ def _warn(state: RunState, code: str, message: str, source: str) -> None:
 
 
 def reopen_reason_text(state: RunState, step: PlanStep, ctx: ToolContext) -> str | None:
-    """The Critic's reason (placeholders resolved) when ``step`` is the step it reopened and this is the rerun."""
+    """The task note (Critic's reason with placeholders resolved, plus its evidence refs) when ``step`` is a step
+    the Critic reopened and has not finished again. Every reopen resets the step to attempts=0 and a Reopen
+    record exists only after the first pass, so any unfinished run of such a step is the rerun (this also covers
+    a second attempt after a failed one)."""
     hit = next((r for r in reversed(state.reopens) if r.step_id == step.id), None)
-    if hit is None or step.attempts != 1 or ctx.paths is None:
+    if hit is None or step.status == "done" or ctx.paths is None:
         return None
     try:
-        return RefResolver(ctx.paths, state).resolve(hit.reason)
+        reason = RefResolver(ctx.paths, state).resolve(hit.reason)
     except RefError:
-        return hit.reason
+        reason = hit.reason
+    return reopen_note(reason, hit.evidence)
 
 
-def apply_reopen(state: RunState, kind: StepKind, reason: str) -> list[PlanStep]:
+def apply_reopen(
+    state: RunState, kind: StepKind, reason: str, evidence: list[EvidenceRef] | None = None
+) -> list[PlanStep]:
     """Send ``kind`` back: that step becomes ``reopened``, everything after it ``pending`` again; findings of
     the agents that will redo the work are dropped; the sign-off is withdrawn. Returns the affected steps."""
     assert state.plan is not None
@@ -318,7 +325,13 @@ def apply_reopen(state: RunState, kind: StepKind, reason: str) -> list[PlanStep]
         state.segments = []
     state.critic_signoff = False
     state.reopens.append(
-        Reopen(step_id=target.id, kind=kind, reason=reason, tool_call_index=len(state.tool_calls))
+        Reopen(
+            step_id=target.id,
+            kind=kind,
+            reason=reason,
+            evidence=evidence or [],
+            tool_call_index=len(state.tool_calls),
+        )
     )
     state.plan.notes.append(f"The Critic reopened '{kind.value}' (step {target.id}).")
     return affected
@@ -356,6 +369,13 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
         s = next_runnable_step(state)
         assert s is not None and s.kind in kinds, f"router sent us to the wrong node for {s}"
         return s
+
+    def reopen_note_for(state: RunState, step: PlanStep, ctx: ToolContext, agent: str) -> str | None:
+        """The Critic's reopen note for ``step`` (None unless it was reopened), recorded in the trace."""
+        note = reopen_reason_text(state, step, ctx)
+        if note:
+            deps.tracer.event("reopen_context", agent=agent, step=step.id, note=note.strip())
+        return note
 
     # ---- intake: split (when the target is known) and a tool-made dataset summary ----
     def intake(state: RunState) -> None:
@@ -474,7 +494,7 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
         step = current_step(state, {StepKind.features})
         ctx = deps.ctx_for(state, FEATURE_ENGINEER)
         policy(state, ctx)  # safety net: also holds if the review step never ran
-        reason = reopen_reason_text(state, step, ctx) if step.attempts == 0 else None
+        reason = reopen_note_for(state, step, ctx, FEATURE_ENGINEER)
 
         def baseline_features() -> TurnResult:  # the plain baseline spec is always a valid feature set
             use_baseline_spec(state)
@@ -501,10 +521,17 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
         runner = {StepKind.cluster: run_cluster_step, StepKind.modeling: run_modeling_step}.get(
             step.kind, run_tuning_step
         )
+        note = reopen_note_for(state, step, ctx, MODEL_BUILDER) if step.kind != StepKind.tuning else None
         local = (
             {"untuned_model": lambda: keep_untuned_model(state, ctx)} if step.kind == StepKind.tuning else {}
         )
-        orch.plan_step(state, step, MODEL_BUILDER, lambda rt: runner(rt, state, step, ctx), local)
+        orch.plan_step(
+            state,
+            step,
+            MODEL_BUILDER,
+            (lambda rt: runner(rt, state, step, ctx, note)) if note else (lambda rt: runner(rt, state, step, ctx)),
+            local,
+        )
 
     # ---- explainer ----
     def explainer(state: RunState) -> None:
@@ -516,7 +543,8 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
             if state.is_clustering
             else {"permutation_importance": lambda: explain_by_permutation(state, ctx)}
         )
-        orch.plan_step(state, step, EXPLAINER, lambda rt: runner(rt, state, step, ctx), local)
+        note = reopen_note_for(state, step, ctx, EXPLAINER)
+        orch.plan_step(state, step, EXPLAINER, lambda rt: runner(rt, state, step, ctx, note), local)
 
     # ---- critic: checklists, then the verdict (sign off | reopen one step | block) ----
     def critic(state: RunState) -> None:
@@ -537,7 +565,17 @@ def build_graph(deps: RunDeps, implemented: Collection[str] = IMPLEMENTED_AGENTS
             state.critic_signoff = True
         elif verdict.verdict == "reopen":
             kind = StepKind(verdict.reopen_step)
-            apply_reopen(state, kind, verdict.reason)
+            evidence = list(
+                {(e.output_id, e.field): e for f in verdict.findings for e in f.evidence}.values()
+            )
+            apply_reopen(state, kind, verdict.reason, evidence)
+            deps.tracer.event(
+                "reopen",
+                agent=CRITIC,
+                step=kind.value,
+                reason=verdict.reason,
+                evidence=[f"{e.output_id}.{e.field}" for e in evidence],
+            )
         else:  # block
             step.status = "failed"
             ids = failed_critical(holder["results"])

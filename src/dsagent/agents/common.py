@@ -126,6 +126,17 @@ class FindingDraft(BaseModel):
     evidence: list[EvidenceRef] = Field(min_length=1, description="(output_id, field) pairs it relies on.")
 
 
+def reopen_note(reason: str | None, evidence: list[EvidenceRef] | None = None) -> str:
+    """The text appended to a reopened step's task: the Critic's exact reason and the evidence it cited."""
+    if not reason:
+        return ""
+    note = f"\nThe Critic sent this step back. Reason: {reason}"
+    refs = list(dict.fromkeys(f"{e.output_id}.{e.field}" for e in evidence or []))
+    if refs:
+        note += f"\nCritic's evidence: {', '.join(refs)}"
+    return note
+
+
 def finding_problems(
     drafts: list[FindingDraft],
     state: RunState,

@@ -290,7 +290,9 @@ def _show(outs: list[Any]) -> str:
     return "\n".join(compact_result(o, max_chars=cap) for o in outs)
 
 
-def run_modeling_step(runtime: AgentRuntime, state: RunState, step: PlanStep, ctx: ToolContext) -> TurnResult:
+def run_modeling_step(
+    runtime: AgentRuntime, state: RunState, step: PlanStep, ctx: ToolContext, reason: str | None = None
+) -> TurnResult:
     """The standard comparison battery runs in code (as the Model Builder); the agent interprets it in ONE
     request. (Live runs showed the model calls tools one per reply, so a code-driven battery is several times
     cheaper in tokens and time for the same tool calls.)"""
@@ -325,7 +327,7 @@ def run_modeling_step(runtime: AgentRuntime, state: RunState, step: PlanStep, ct
     res = runtime.run_turn(
         MODEL_SPEC,
         step=step.id,
-        task=_task_header(state) + task + "\nResults:\n" + _show(outs),
+        task=_task_header(state) + task + (reason or "") + "\nResults:\n" + _show(outs),
         ctx=ctx,
         submission=submission,
         tools=(),

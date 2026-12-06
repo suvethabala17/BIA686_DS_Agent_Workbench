@@ -53,7 +53,7 @@ function renderWelcome() {
 function samplePicker() {
   return `<div class="modal" data-close-samples><div class="card picker" role="dialog" aria-label="Sample datasets">
     <div class="picker-head"><h3>Sample datasets</h3><span class="mini">Made-up data with known problems, so you can see what the workbench catches.</span><button class="x" data-close-samples title="Close">×</button></div>
-    <div class="picker-list">${S.datasets.map(d => `<button class="pick" data-bench="${esc(d.name)}"><b>${esc(d.name.replace(/_/g, " "))}</b><span>${esc(SAMPLE_TEXT[d.name] || d.description)}</span><em class="mono">${int(d.n_rows)} rows</em></button>`).join("") || '<div class="mini">No sample datasets found. Create them with scripts/make_benchmarks.py.</div>'}</div>
+    <div class="picker-list">${S.datasets.map(d => `<button class="pick" data-bench="${esc(d.name)}"><b>${esc(d.name.replace(/_/g, " "))}</b><span>${esc(SAMPLE_TEXT[d.name] || d.description)}</span><em class="mono">${int(d.n_rows)} rows</em></button>`).join("") || '<div class="mini">No sample datasets found. Create them with scripts/benchmark_report.py.</div>'}</div>
   </div></div>`;
 }
 

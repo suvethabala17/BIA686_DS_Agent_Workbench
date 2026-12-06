@@ -164,9 +164,7 @@ def feature_task(state: RunState, base_output_id: str, base_summary: str, reason
         f"Dataset: {json.dumps(view['dataset'], separators=(',', ':'))}\n"
         "Propose and evaluate candidate specs, then call submit_features."
     )
-    if reason:
-        task += f"\nThe Critic sent this step back. Reason: {reason}"
-    return task
+    return task + (reason or "")  # ``reason`` is the ready-made reopen note (see common.reopen_note)
 
 
 def run_feature_step(

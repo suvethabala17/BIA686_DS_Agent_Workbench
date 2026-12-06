@@ -155,7 +155,9 @@ def run_cluster_battery(ctx: ToolContext, state: RunState) -> list[Any]:
     return outs
 
 
-def run_cluster_step(runtime: AgentRuntime, state: RunState, step: PlanStep, ctx: ToolContext) -> TurnResult:
+def run_cluster_step(
+    runtime: AgentRuntime, state: RunState, step: PlanStep, ctx: ToolContext, reason: str | None = None
+) -> TurnResult:
     if ctx.paths is None:
         raise ValueError("Clustering needs a persisted run.")
     state.segments = []  # a reopened step starts from a clean slate
@@ -182,7 +184,7 @@ def run_cluster_step(runtime: AgentRuntime, state: RunState, step: PlanStep, ctx
         }
         for r in scores.rows
     ]
-    task += (
+    task += (reason or "") + (
         f"\nGoal: {state.goal.text}\nResults:\n"
         + "\n".join(compact_result(o, max_chars=1500) for o in shown)
         + f"\nchoose_k {scores.output_id} rows[k=<k>].<field>: {json.dumps(table, separators=(',', ':'))}"
@@ -294,14 +296,16 @@ def segment_problems(
     return problems
 
 
-def run_segment_step(runtime: AgentRuntime, state: RunState, step: PlanStep, ctx: ToolContext) -> TurnResult:
+def run_segment_step(
+    runtime: AgentRuntime, state: RunState, step: PlanStep, ctx: ToolContext, reason: str | None = None
+) -> TurnResult:
     if ctx.paths is None or state.clustering is None:
         raise ValueError("The clustering step must finish before the segments are explained.")
     resolver = RefResolver(ctx.paths, state)
     res = runtime.run_turn(
         SEGMENT_SPEC,
         step=step.id,
-        task=_segment_task(state, ctx),
+        task=_segment_task(state, ctx) + (reason or ""),
         ctx=ctx,
         submission=Submission(
             name="submit_explanation",

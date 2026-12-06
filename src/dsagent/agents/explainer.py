@@ -52,7 +52,9 @@ def selected_ref(state: RunState) -> str:
     return sel.ref
 
 
-def run_explain_step(runtime: AgentRuntime, state: RunState, step: PlanStep, ctx: ToolContext) -> TurnResult:
+def run_explain_step(
+    runtime: AgentRuntime, state: RunState, step: PlanStep, ctx: ToolContext, reason: str | None = None
+) -> TurnResult:
     if ctx.paths is None:
         raise ValueError("The Explainer needs a persisted run.")
     ref = selected_ref(state)
@@ -84,6 +86,7 @@ def run_explain_step(runtime: AgentRuntime, state: RunState, step: PlanStep, ctx
         + compact_result(sg, max_chars=2400)
         + "\n"
         + compact_result(sl, max_chars=2400)
+        + (reason or "")
         + "\nCall submit_explanation."
     )
     res = runtime.run_turn(EXPLAIN_SPEC, step=step.id, task=task, ctx=ctx, submission=submission, tools=())

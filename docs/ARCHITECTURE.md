@@ -623,8 +623,8 @@ limits are copied into `RunState.limits` so every run is reproducible.
 
 ## 9. Interfaces
 
-- **API** (`dsagent.api`, FastAPI): `POST /runs` (upload + goal), `GET /runs/{id}` (state view),
-  `GET /runs/{id}/artifacts/{aid}`, `POST /runs/{id}/answer` (reply to the principal's questions). Runs execute in
+- **API** (`dsagent.api.app`, FastAPI): `POST /api/runs` (upload + goal), `GET /api/runs/{id}/status` (state view),
+  `GET /api/runs/{id}/artifacts/{name}`. Runs execute in
   a background worker. This is the deployment seam.
 - **UI** (`ui/`, Streamlit): a thin client over the API (or over `dsagent` functions in local mode). It renders
   Plotly JSON, findings, the leaderboard, tuning curves, and SHAP charts.
@@ -653,6 +653,5 @@ for the MVP, and each item slots in behind an existing seam:
   the Optuna search space.
 - **More Optuna plots:** slice and contour plots in `tools.tuning.optuna_plots`.
 - **More explainability:** SHAP dependence plots.
-- **FastAPI backend** (`dsagent.api`): `POST /runs`, polling, artifact download, background worker.
 - **Docker sandbox** for LLM-generated code (required before any public deployment) and the deployment setup.
 - **A separate Reporter agent**, replacing the Principal-filled template once the report needs richer narrative.

@@ -1,4 +1,4 @@
-"""The whole graph (intake -> plan -> audit -> review -> features -> models -> explain -> critic -> final
+﻿"""The whole graph (intake -> plan -> audit -> review -> features -> models -> explain -> critic -> final
 evaluation -> report) with a scripted fake LLM. No network. Every reference the fake writes points at a real saved
 tool output, so everything the pipeline records is genuinely checked by the real validators.
 """
@@ -18,8 +18,8 @@ from dsagent.core.paths import RunPaths
 from dsagent.core.refs import RefResolver, find_bare_numbers
 from dsagent.core.state import load_state
 from dsagent.tools.critique import names_for_run
-from tests.agents.conftest import make_llm
-from tests.agents.fakes import GOAL, LEAK, PipelineBrain
+from tests.agents.conftest import make_llm, offered_tools
+from tests.agents.fakes import GOAL, LEAK, PipelineBrain, n_assistant, user_text
 
 PIPELINE_NODES = [
     "intake",
@@ -353,6 +353,52 @@ def test_critic_reopens_one_step_once_then_signs_off(keys, bench_dir, tmp_path):
     md = (RunPaths.for_run("e2e", tmp_path).dir / "report.md").read_text(encoding="utf-8")
     assert "reopened step" in md and "Look at the explanation again." in md
     assert s.graph_steps <= s.limits.agents.max_graph_steps
+
+
+REASON_FEATURES = "Engineered ratios look unstable: rebuild the features with plain aggregates only."
+
+
+def _prompts_for(brain, submit: str) -> list[str]:
+    """The first user prompt of each turn of the agent that submits with ``submit``."""
+    return [
+        user_text(kw)
+        for kw in brain.requests
+        if offered_tools(kw) and submit in offered_tools(kw) and n_assistant(kw) == 0
+    ]
+
+
+def test_critic_reopen_reason_and_evidence_reach_the_reopened_feature_engineer(keys, bench_dir, tmp_path):
+    brain = PipelineBrain(
+        critic=[
+            {"verdict": "reopen", "reopen_step": "features", "reason": REASON_FEATURES},
+            {"verdict": "sign_off"},
+        ]
+    )
+    s = go(bench_dir, tmp_path, brain).state
+    assert s.critic_signoff is True and [r.kind.value for r in s.reopens] == ["features"]
+    assert s.reopens[0].evidence  # the Critic's cited evidence is kept with the reopen
+    first, second = _prompts_for(brain, "submit_features")[:2]
+    assert REASON_FEATURES not in first and "The Critic sent this step back" not in first
+    assert f"The Critic sent this step back. Reason: {REASON_FEATURES}" in second
+    for e in s.reopens[0].evidence:
+        assert f"{e.output_id}.{e.field}" in second
+    # nobody else gets the note (modeling is redone too, but it was not the reopened step)
+    assert all("The Critic sent this step back" not in p for p in _prompts_for(brain, "submit_modeling"))
+    events = read_trace(RunPaths.for_run("e2e", tmp_path).trace_jsonl)
+    (reopen,) = [e for e in events if e["type"] == "reopen"]
+    assert reopen["reason"] == REASON_FEATURES and reopen["step"] == "features"
+    (ctx_ev,) = [e for e in events if e["type"] == "reopen_context"]
+    assert ctx_ev["agent"] == "feature_engineer" and REASON_FEATURES in ctx_ev["note"]
+
+
+def test_critic_reopen_reason_reaches_the_reopened_explainer(keys, bench_dir, tmp_path):
+    reason = "Explain why the top feature dominates."
+    brain = PipelineBrain(
+        critic=[{"verdict": "reopen", "reopen_step": "explain", "reason": reason}, {"verdict": "sign_off"}]
+    )
+    go(bench_dir, tmp_path, brain)
+    first, second = _prompts_for(brain, "submit_explanation")
+    assert reason not in first and f"Reason: {reason}" in second
 
 
 @pytest.mark.slow

@@ -80,7 +80,7 @@ uv run pytest                # run tests (fast ones; tests marked "slow" are exc
 uv run pytest -m slow        # run only the slow tests
 uv run ruff check .          # lint
 uv run streamlit run ui/app.py           # UI (later phase)
-uv run uvicorn dsagent.api.main:app --reload   # API (later phase)
+uv run uvicorn dsagent.api.app:app --reload   # API (later phase)
 ```
 
 ## Conventions
