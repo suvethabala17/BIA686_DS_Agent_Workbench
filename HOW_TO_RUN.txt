@@ -1,0 +1,111 @@
+BIA686 DS Agent Workbench - how to run it
+=========================================
+
+You do not need an API key. "Autopilot" mode is free, works offline and uses no AI.
+Three finished example runs are included, so you can look at results right away.
+
+The first start takes a few minutes: it downloads the Python libraries the project needs (one time only, about 1.5 GB of disk space).
+After that it starts in a few seconds.
+
+
+1. Install Python 3.13 (or 3.12)
+--------------------------------
+Windows: download the installer from https://www.python.org/downloads/ and run it.
+         On the first screen tick "Add python.exe to PATH", then click "Install Now".
+Mac:     download the macOS installer from https://www.python.org/downloads/ and run it.
+
+(If Python is already installed, check the version: open a terminal and type  python --version  ,
+ or  python3 --version  on a Mac. If it says 3.12 or 3.13 you are ready.)
+
+
+2. Unzip the folder
+-------------------
+Windows: right-click the zip file > "Extract All..." > "Extract".
+Mac:     double-click the zip file.
+
+You get a folder named BIA686_DS_Agent_Workbench_Balakrishnan.
+Windows tip: if you see a "path too long" error, extract it to a short location such as C:\BIA686 instead.
+
+
+3. Start the dashboard (one command)
+------------------------------------
+Windows:
+  1. Open the extracted folder in File Explorer.
+  2. Click the address bar at the top, type  powershell  and press Enter. A blue window opens in that folder.
+  3. Copy this line, paste it into the window and press Enter:
+
+       powershell -ExecutionPolicy Bypass -File scripts\start.ps1
+
+Mac:
+  1. Open the Terminal app (Applications > Utilities > Terminal).
+  2. Type  cd  followed by a space, drag the extracted folder onto the Terminal window, and press Enter.
+  3. Copy this line, paste it and press Enter:
+
+       bash scripts/start.sh
+
+The script installs "uv" (the package manager this project uses) if it is missing, creates a private Python
+environment inside the folder (.venv), creates a .env file for optional API keys, and starts the dashboard.
+It is ready when you see a line like:  Uvicorn running on http://127.0.0.1:8000
+
+Keep that window open while you use the dashboard. To stop it, click the window and press Ctrl+C.
+
+
+4. Open the dashboard
+---------------------
+Your browser should open by itself. If it does not, open this address in any browser:
+
+    http://127.0.0.1:8000/
+
+You see the welcome screen: "Turn a spreadsheet into a prediction you can trust."
+
+
+5. Look at the three example runs (no key needed)
+-------------------------------------------------
+Click "Past runs" in the top-right corner. Under "My runs" there are three finished examples, made with the
+AI agents (Claude):
+
+  * leaky_churn.csv      - predict which customers churn. The dataset has a column that secretly gives away
+                           the answer; see how the agents find it and keep it out of the model.
+  * telco_churn.csv      - real public data: which telecom customers will churn.
+  * segments_four.csv    - no target: the rows are grouped into customer segments, and each segment is described.
+
+Click one to open it. You see a short summary first; click "Show full analysis" for everything else (charts,
+decisions, the report and the model validation document). The "Evaluation" button at the top shows the
+scorecards from the test suite.
+
+
+6. Try a new run yourself with Autopilot (free, no key)
+-------------------------------------------------------
+  1. Click "+ New analysis" (or the "DS Agent Workbench" logo) to get back to the welcome screen.
+  2. Click "try a sample dataset" and choose "leaky churn" (or upload your own CSV file).
+  3. Type a goal, for example:  predict which customers will churn   and click Continue.
+  4. Check the column to predict (for leaky churn: churned) and click Continue.
+  5. Leave "Autopilot" selected and click "Run".
+     If "Let me check which columns get excluded" is ticked, the run pauses after the data check and shows
+     which columns it wants to leave out; approve them to continue.
+A run takes a few minutes on a laptop.
+
+
+7. Optional: try the AI agents and the chat (needs your own API key)
+--------------------------------------------------------------------
+AI agents mode and the Chat button need a key from an AI provider. A run costs about 2 US cents with Claude.
+  1. Get an Anthropic API key at https://console.anthropic.com/ (Groq and Google Gemini keys also work).
+  2. Open the file named .env in the project folder with Notepad (Windows) or TextEdit (Mac).
+     It is created the first time you run the start command. On a Mac, press Cmd+Shift+. in Finder to see
+     files whose names start with a dot.
+  3. Put your key after the = sign, with no spaces or quotes, for example:
+       ANTHROPIC_API_KEY=your-key-here
+     Save the file.
+  4. Stop the dashboard (Ctrl+C) and run the start command again.
+Now "AI agents" can be chosen in step 5 of a new analysis, and the Chat button works.
+Only summaries of your columns are sent to the AI provider, never your rows.
+
+
+More
+----
+README.md                     what the project does and how it works
+docs/ARCHITECTURE.md          design of the agents and tools
+docs/AUTOPILOT_VS_AGENTS.md   Autopilot compared with the AI agents
+docs/REAL_DATA_RESULTS.md     results on six real public datasets
+docs/examples/                an example model validation document
+evals/results/                evaluation scorecards
